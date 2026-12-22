@@ -207,28 +207,30 @@ fn escrow_parties_match(delivery: &DeliveryRecord, escrow: &shared_types::Escrow
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum DeliveryError {
-    InvalidMetadata = 2,
+    // Discriminants start at 200 to avoid any overlap with
+    // shared_types::TrustchainError (1..=15).
+    InvalidMetadata = 200,
     /// A batch operation (e.g. create_deliveries_batch) exceeded MAX_BATCH_SIZE.
-    BatchTooLarge = 3,
+    BatchTooLarge = 201,
     /// A driver address matched the delivery's sender or recipient, which is
     /// never valid — enforced both at assignment time and again at
     /// confirmation time as a defense-in-depth check.
-    InvalidDriver = 4,
+    InvalidDriver = 202,
     /// Sender and recipient must be different parties.
-    InvalidParties = 5,
+    InvalidParties = 203,
     /// The escrow securing this delivery is not present, or is not in the
     /// `Locked` state, at a point where funded escrow is a precondition
     /// (currently: the `Active -> InTransit` transition). See Issue #298.
-    EscrowNotLocked = 6,
-    InvalidIndexKind = 7,
+    EscrowNotLocked = 204,
+    InvalidIndexKind = 205,
     /// The escrow securing this delivery is bound to a different driver,
     /// sender, or recipient than the delivery record, so confirming would
     /// mark the delivery complete while paying someone else.
-    EscrowPartyMismatch = 8,
+    EscrowPartyMismatch = 206,
     /// `assign_driver` was called with no identity_reputation_contract
     /// configured and the deployment has not opted into no-identity mode
     /// via `set_identity_optional`, so the driver cannot be verified.
-    IdentityNotConfigured = 9,
+    IdentityNotConfigured = 207,
 }
 
 mod constants {
@@ -1768,7 +1770,9 @@ impl DeliveryContract {
                         &env,
                         env.current_contract_address().into_val(&env),
                         driver_addr.into_val(&env),
+                        u64::from(delivery_id).into_val(&env),
                         1u32.into_val(&env),
+                        0u32.into_val(&env),
                     ],
                 );
             }

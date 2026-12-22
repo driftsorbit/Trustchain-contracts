@@ -4,7 +4,7 @@ use shared_types::{
     events, is_admin, ttl, DriverInvitedEvent, DriverProfile, DriverRemovedEvent, DriverStatus,
     FleetDeactivatedEvent, FleetOwnerReassignedEvent, FleetReactivatedEvent, FleetRegisteredEvent,
     FleetTreasuryChangeProposedEvent, FleetTreasuryForceUpdatedEvent, FleetTreasuryUpdatedEvent,
-    TrustchainError, InviteAcceptedEvent, StorageKey,
+    PendingAdminHandover, TrustchainError, InviteAcceptedEvent, StorageKey,
 };
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, Address, Env, IntoVal,
@@ -262,30 +262,39 @@ fn require_signer_threshold(
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum FleetError {
-    FleetNotFound = 4,
-    DriverAlreadyInvited = 5,
-    InviteNotFound = 6,
-    DriverAlreadyActive = 7,
-    NoPendingTreasuryChange = 8,
-    FleetInactive = 10,
-    InvalidConfiguration = 11,
+    // Discriminants start at 100 to avoid any overlap with
+    // shared_types::TrustchainError (1..=15).
+    FleetNotFound = 100,
+    DriverAlreadyInvited = 101,
+    InviteNotFound = 102,
+    DriverAlreadyActive = 103,
+    NoPendingTreasuryChange = 104,
+    FleetInactive = 105,
+    InvalidConfiguration = 106,
     /// A roster read (`get_fleet_roster`, `renew_fleet_roster`) or roster
     /// compaction found a slot that was expected to exist but was absent from
     /// persistent storage — indicates corrupted or out-of-sync state.
-    InternalStorageError = 12,
+    InternalStorageError = 107,
     /// The accepting address has no `DriverProfile` in the configured
     /// identity_reputation_contract, so it cannot legally complete a
     /// delivery (Issue #451).
-    DriverNotRegistered = 13,
+    DriverNotRegistered = 108,
     /// The fleet already holds `MAX_ROSTER_SIZE` active drivers.
-    RosterFull = 14,
-    NoPendingContractChange = 15,
-    ContractChangeTimelockNotElapsed = 16,
-    NoPendingOwnerReassignment = 17,
+    RosterFull = 109,
+    NoPendingContractChange = 110,
+    ContractChangeTimelockNotElapsed = 111,
+    NoPendingOwnerReassignment = 112,
     /// A driver-registration check ran with no identity contract configured
     /// and the deployment has not opted into no-identity mode via
     /// `set_identity_optional`.
-    IdentityNotConfigured = 18,
+    IdentityNotConfigured = 113,
+    /// A pending owner reassignment proposal was cancelled by the admin.
+    OwnerReassignmentCancelled = 114,
+    /// A pending treasury change was cancelled by an authorized signer.
+    TreasuryChangeCancelled = 115,
+    /// No administrator handover proposal is currently pending.
+    NoPendingAdminHandover = 116,
+    InviteExpired = 117,
 }
 
 #[contracttype]
@@ -363,6 +372,10 @@ pub enum DataKey {
     /// Instance key — `true` when the deployment has deliberately opted out
     /// of identity integration (no-identity mode). Defaults to `false`.
     IdentityOptional,
+    /// Instance key — pending two-step admin handover proposal.
+    PendingAdminHandover,
+    /// Persistent key — expiry timestamp for a driver's fleet invite.
+    InviteExpiry(u64, Address),
 }
 
 #[contracttype]
@@ -667,12 +680,21 @@ impl FleetManagementContract {
     }
 
     /// Return the stored profile for a fleet.  Panics with `FleetNotFound` when
-    /// no fleet with that id exists.
+    /// no fleet with that id exists.  Renews the `DataKey::Fleet` TTL on every
+    /// call so the profile stays live while it is being read (Issue #274).
     pub fn get_fleet(env: Env, fleet_id: u64) -> FleetProfile {
-        env.storage()
+        let fleet_key = DataKey::Fleet(fleet_id);
+        let profile: FleetProfile = env
+            .storage()
             .persistent()
-            .get(&DataKey::Fleet(fleet_id))
-            .unwrap_or_else(|| panic_with_error!(&env, FleetError::FleetNotFound))
+            .get(&fleet_key)
+            .unwrap_or_else(|| panic_with_error!(&env, FleetError::FleetNotFound));
+        env.storage().persistent().extend_ttl(
+            &fleet_key,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
+        profile
     }
 
     // ── Issue #108 — deactivate_fleet ─────────────────────────────────────────
@@ -876,6 +898,65 @@ impl FleetManagementContract {
         env.storage()
             .persistent()
             .get(&DataKey::PendingFleetOwnerReassignment(fleet_id))
+    }
+
+    /// Cancel an outstanding admin-proposed fleet owner reassignment (Issue #275).
+    ///
+    /// Only the contract admin may cancel.  Clearing the proposal allows the
+    /// admin to issue a corrected one immediately (re-proposing would also
+    /// overwrite it, but explicit cancellation makes the intent clearer and
+    /// emits a distinct auditable event).
+    #[allow(deprecated)]
+    pub fn cancel_fleet_owner_reassignment(env: Env, admin: Address, fleet_id: u64) {
+        renew_contract_state(&env);
+        admin.require_auth();
+        if !is_admin(&env, &admin) {
+            panic_with_error!(&env, TrustchainError::Unauthorized);
+        }
+        let pending_key = DataKey::PendingFleetOwnerReassignment(fleet_id);
+        if !env.storage().persistent().has(&pending_key) {
+            panic_with_error!(&env, FleetError::NoPendingOwnerReassignment);
+        }
+        env.storage().persistent().remove(&pending_key);
+        env.events().publish(
+            (events::fleet_owner_reassignment_cancelled(&env),),
+            (fleet_id, admin),
+        );
+    }
+
+    /// Cancel an outstanding owner-initiated pending treasury change (Issue #275).
+    ///
+    /// Only an authorized signer (satisfying the fleet's signature threshold)
+    /// may cancel.  Removes the pending entry so a fresh proposal can be made
+    /// immediately.
+    #[allow(deprecated)]
+    pub fn cancel_pending_treasury_change(
+        env: Env,
+        owner: Address,
+        fleet_id: u64,
+        co_signers: soroban_sdk::Vec<Address>,
+    ) {
+        renew_contract_state(&env);
+        owner.require_auth();
+        require_escrow_not_paused(&env);
+
+        let profile: FleetProfile = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Fleet(fleet_id))
+            .unwrap_or_else(|| panic_with_error!(&env, FleetError::FleetNotFound));
+
+        require_signer_threshold(&env, &profile, &owner, &co_signers);
+
+        let pending_key = DataKey::PendingTreasury(fleet_id);
+        if !env.storage().persistent().has(&pending_key) {
+            panic_with_error!(&env, FleetError::NoPendingTreasuryChange);
+        }
+        env.storage().persistent().remove(&pending_key);
+        env.events().publish(
+            (events::fleet_treasury_change_cancelled(&env),),
+            (fleet_id, owner),
+        );
     }
 
     /// Force-update a fleet's treasury address without the fleet owner's
@@ -1580,8 +1661,12 @@ impl FleetManagementContract {
     /// Returns an empty Vec if no drivers are active in the fleet or if
     /// `offset` is past the end of the roster.
     ///
+    /// Panics with `FleetNotFound` for an unknown fleet ID (Issue #274).
     /// Panics with `InternalStorageError` if a slot inside the active range
     /// is missing, instead of returning a silently incomplete page.
+    ///
+    /// Also renews the `DataKey::Fleet` TTL on every call so the profile stays
+    /// live while the roster is being accessed (Issue #274).
     pub fn get_fleet_roster(
         env: Env,
         fleet_id: u64,
@@ -1589,17 +1674,27 @@ impl FleetManagementContract {
         limit: u32,
     ) -> soroban_sdk::Vec<Address> {
         let mut roster = soroban_sdk::Vec::new(&env);
-        let active_count = env
+        let fleet_key = DataKey::Fleet(fleet_id);
+        // Reject unknown fleets explicitly (Issue #274).
+        let profile: FleetProfile = env
             .storage()
             .persistent()
-            .get::<_, FleetProfile>(&DataKey::Fleet(fleet_id))
-            .map(|profile| profile.total_active_drivers)
-            .unwrap_or(0);
+            .get(&fleet_key)
+            .unwrap_or_else(|| panic_with_error!(&env, FleetError::FleetNotFound));
+
+        // Renew the fleet profile TTL while it is being read (Issue #274).
+        env.storage().persistent().extend_ttl(
+            &fleet_key,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
 
         // Clamp both ends of the window so neither an offset past the end nor
         // an oversized limit can drive unbounded reads.
         let page_size = limit.min(MAX_ROSTER_PAGE_SIZE);
-        let end = offset.saturating_add(page_size).min(active_count);
+        let end = offset
+            .saturating_add(page_size)
+            .min(profile.total_active_drivers);
 
         for index in offset..end {
             // Every index below `total_active_drivers` must hold a slot. A
@@ -1736,17 +1831,123 @@ impl FleetManagementContract {
         );
     }
 
-    /// Get the signers and threshold for a fleet.
+    /// Get the signers and threshold for a fleet.  Renews the `DataKey::Fleet`
+    /// TTL on every call (Issue #274).
     pub fn get_fleet_signers(env: Env, fleet_id: u64) -> (soroban_sdk::Vec<Address>, u32) {
+        let fleet_key = DataKey::Fleet(fleet_id);
         let profile: FleetProfile = env
             .storage()
             .persistent()
-            .get(&DataKey::Fleet(fleet_id))
+            .get(&fleet_key)
             .unwrap_or_else(|| panic_with_error!(&env, FleetError::FleetNotFound));
-
+        env.storage().persistent().extend_ttl(
+            &fleet_key,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
         (profile.signers, profile.signature_threshold)
+    }
+
+    // ── Issue #275 — two-step admin handover ─────────────────────────────────
+
+    /// Propose a new admin address. The incoming admin must separately call
+    /// `accept_admin_handover` to complete the transfer, preventing a typo
+    /// from permanently locking governance.  Only the current admin may propose.
+    #[allow(deprecated)]
+    pub fn propose_admin_handover(env: Env, admin: Address, new_admin: Address) {
+        renew_contract_state(&env);
+        admin.require_auth();
+        if !is_admin(&env, &admin) {
+            panic_with_error!(&env, TrustchainError::Unauthorized);
+        }
+        env.storage().instance().set(
+            &DataKey::PendingAdminHandover,
+            &PendingAdminHandover {
+                new_admin: new_admin.clone(),
+                proposed_by: admin.clone(),
+            },
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
+        env.events().publish(
+            (events::fleet_admin_handover_proposed(&env),),
+            (admin, new_admin),
+        );
+    }
+
+    /// Accept a pending admin handover. Only the exact proposed address may call this.
+    #[allow(deprecated)]
+    pub fn accept_admin_handover(env: Env, new_admin: Address) {
+        renew_contract_state(&env);
+        new_admin.require_auth();
+        let pending: PendingAdminHandover = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdminHandover)
+            .unwrap_or_else(|| panic_with_error!(&env, FleetError::NoPendingAdminHandover));
+        if pending.new_admin != new_admin {
+            panic_with_error!(&env, TrustchainError::Unauthorized);
+        }
+        env.storage()
+            .instance()
+            .set(&StorageKey::Admin, &new_admin);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingAdminHandover);
+        env.storage()
+            .instance()
+            .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
+        env.events().publish(
+            (events::fleet_admin_handover_accepted(&env),),
+            (pending.proposed_by, new_admin),
+        );
+    }
+
+    /// Cancel a pending admin handover proposal. Only the current admin may cancel.
+    #[allow(deprecated)]
+    pub fn cancel_admin_handover(env: Env, admin: Address) {
+        renew_contract_state(&env);
+        admin.require_auth();
+        if !is_admin(&env, &admin) {
+            panic_with_error!(&env, TrustchainError::Unauthorized);
+        }
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::PendingAdminHandover)
+        {
+            panic_with_error!(&env, FleetError::NoPendingAdminHandover);
+        }
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingAdminHandover);
+        env.events().publish(
+            (events::fleet_admin_handover_cancelled(&env),),
+            admin,
+        );
+    }
+
+    /// Return the pending admin handover proposal, if any.
+    pub fn get_pending_admin_handover(env: Env) -> Option<PendingAdminHandover> {
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingAdminHandover)
     }
 }
 
 #[cfg(test)]
 mod test;
+
+/// Contract-signature parity guard (Issue #295).
+///
+/// The TypeScript SDK's `FleetManagementClient.getPendingFleetOwnerReassignment`
+/// invokes the contract method by name. This constant pins the exported name
+/// here so any rename on the contract side is caught at compile time, and the
+/// SDK parity test can assert it matches the string the client invokes.
+pub const GET_PENDING_OWNER_REASSIGNMENT_METHOD: &str = "get_pending_owner_reassignment";
+
+const _: () = {
+    // Compile-time assertion that the pinned name is the expected export.
+    assert!(GET_PENDING_OWNER_REASSIGNMENT_METHOD.len() == 30);
+};

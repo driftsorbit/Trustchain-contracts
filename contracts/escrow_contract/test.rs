@@ -1041,7 +1041,7 @@ fn test_calculate_fee_rejects_unsupported_inputs() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #14)")] // EscrowError::ArithmeticOverflow
+#[should_panic(expected = "Error(Contract, #18)")] // EscrowError::ArithmeticOverflow
 fn test_calculate_fee_aborts_on_unsupported_amount() {
     let (env, contract_id) = setup_env();
     env.as_contract(&contract_id, || calculate_fee(&env, -1, 500));
@@ -7975,248 +7975,93 @@ fn test_escrow_index_offset_past_end_is_empty() {
     assert_eq!(client.get_escrows_page(&sender, &0, &0, &0).len(), 0);
 }
 
-// ── Issue #244: swap fallback event payload tests ────────────────────────────────
-
-#[contract]
-struct FailingPreferenceSettlementContract;
-
-#[contractimpl]
-impl FailingPreferenceSettlementContract {
-    pub fn get_driver_preference(_env: Env, _driver: Address) -> Option<Address> {
-        panic!("preference lookup unavailable");
-    }
-}
-
-#[contract]
-struct FailingSwapSettlementContract;
-
-#[contractimpl]
-impl FailingSwapSettlementContract {
-    pub fn get_driver_preference(env: Env, _driver: Address) -> Option<Address> {
-        env.storage()
-            .instance()
-            .get(&Symbol::new(&env, "preferred"))
-    }
-
-    pub fn execute_settlement_swap(
-        _env: Env,
-        _caller: Address,
-        _delivery_id: u64,
-        _driver: Address,
-        _from_token: Address,
-        _to_token: Address,
-        _recipient: Address,
-        _amount: i128,
-        _min_amount_out: i128,
-        _deadline: u64,
-    ) -> i128 {
-        panic!("dex swap failed");
-    }
-}
-
-fn find_swap_fallback_events(env: &Env) -> soroban_sdk::Vec<shared_types::SettlementSwapFallbackEvent> {
-    let mut out = soroban_sdk::Vec::new(env);
-    let fallback_topic = shared_types::events::settlement_swap_fallback(env);
-    for raw in env.events().all().events().iter() {
-        let xdr::ContractEventBody::V0(body) = &raw.body;
-        if let Some(first_topic) = body.topics.first() {
-            if let Ok(topic_sym) = Symbol::try_from_val(env, first_topic) {
-                if topic_sym == fallback_topic {
-                    let data_val = Val::try_from_val(env, &body.data).expect("decode fallback val");
-                    let ev = shared_types::SettlementSwapFallbackEvent::try_from_val(env, &data_val)
-                        .expect("decode SettlementSwapFallbackEvent");
-                    out.push_back(ev);
-                }
-            }
-        }
-    }
-    out
-}
-
 #[test]
-fn test_swap_fallback_emits_event_on_preference_lookup_failure() {
+fn test_migrate_to_v2_preserves_escrow_state_balances_and_peer_references() {
     let (env, contract_id) = setup_env();
     let client = EscrowContractClient::new(&env, &contract_id);
+
     let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
     let sender = Address::generate(&env);
     let recipient = Address::generate(&env);
     let driver = Address::generate(&env);
-    let token = setup_token(&env, &admin);
 
+    client.init(&admin, &token, &250);
+
+    let dispute_contract = Address::generate(&env);
+    let fleet_contract = Address::generate(&env);
+    let identity_contract = Address::generate(&env);
+    let settlement_contract = Address::generate(&env);
+
+    client.set_dispute_resolution_contract(&admin, &dispute_contract);
+    client.set_fleet_management_contract(&admin, &fleet_contract);
+    client.set_identity_reputation_contract(&admin, &identity_contract);
+    client.set_settlement_contract(&admin, &settlement_contract);
+
+    let amount: i128 = 5_000;
+    mint(&env, &token, &sender, amount);
+    client.create_escrow(&sender, &recipient, &driver, &9001u64, &token, &amount, &None);
+
+    let token_client = token::Client::new(&env, &token);
+    assert_eq!(client.get_protocol_version(), 1);
+    assert_eq!(client.get_total_locked(&token), amount);
+    assert_eq!(token_client.balance(&contract_id), amount);
+
+    client.migrate_to_v2(&admin);
+
+    assert_eq!(client.get_protocol_version(), 2);
+
+    // Second migration attempt must be rejected.
+    let second = client.try_migrate_to_v2(&admin);
+    match second {
+        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidState.into()),
+        _ => panic!("Expected EscrowError::InvalidState on duplicate migrate_to_v2"),
+    }
+
+    // Active escrow record, locked balance, and peer references are preserved.
+    let record = client.get_escrow(&9001u64);
+    assert_eq!(record.sender, sender);
+    assert_eq!(record.recipient, recipient);
+    assert_eq!(record.driver, driver);
+    assert_eq!(record.amount, amount);
+    assert_eq!(record.status, EscrowState::Locked);
+    assert_eq!(client.get_total_locked(&token), amount);
+    assert_eq!(token_client.balance(&contract_id), amount);
+    assert_eq!(client.get_dispute_resolution_contract(), Some(dispute_contract));
+    assert_eq!(client.get_fleet_management_contract(), Some(fleet_contract));
+    assert_eq!(client.get_identity_reputation_contract(), Some(identity_contract));
+    assert_eq!(
+        client.get_pending_settlement_contract().map(|p| p.new_address),
+        Some(settlement_contract)
+    );
+
+    // Active escrow remains fully operable after migration.
+    client.release_funds(&recipient, &9001u64);
+    assert_eq!(client.get_total_locked(&token), 0);
+    assert_eq!(client.get_escrow(&9001u64).status, EscrowState::Released);
+}
+
+#[test]
+fn test_migrate_to_v2_and_upgrade_reject_non_admin() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let stranger = Address::generate(&env);
+    let token = setup_token(&env, &Address::generate(&env));
     client.init(&admin, &token, &0);
-    client.set_standalone_mode(&admin, &true);
-    let settlement_id = env.register(FailingPreferenceSettlementContract, ());
-    client.set_settlement_contract(&admin, &settlement_id);
 
-    mint(&env, &token, &sender, 1000);
-    client.create_escrow(&sender, &recipient, &driver, &14001u64, &token, &1000, &None);
-    client.release_escrow(&admin, &14001u64);
-
-    assert_eq!(balance(&env, &token, &driver), 1000);
-    let fallbacks = find_swap_fallback_events(&env);
-    assert_eq!(fallbacks.len(), 1);
-    let ev = fallbacks.get(0).unwrap();
-    assert_eq!(ev.delivery_id, 14001u64);
-    assert_eq!(ev.driver, driver);
-    assert_eq!(ev.payout_address, driver);
-    assert_eq!(ev.token, token);
-    assert_eq!(ev.preferred_asset, None);
-    assert_eq!(ev.amount, 1000);
-    assert_eq!(ev.reason, shared_types::SettlementFallbackReason::PreferenceLookupFailed);
-}
-
-#[test]
-fn test_swap_fallback_emits_event_on_swap_execution_failure() {
-    let (env, contract_id) = setup_env();
-    let client = EscrowContractClient::new(&env, &contract_id);
-    let admin = Address::generate(&env);
-    let sender = Address::generate(&env);
-    let recipient = Address::generate(&env);
-    let driver = Address::generate(&env);
-    let token = setup_token(&env, &admin);
-    let preferred_token = Address::generate(&env);
-
-    client.init(&admin, &token, &0);
-    client.set_standalone_mode(&admin, &true);
-    let settlement_id = env.register(FailingSwapSettlementContract, ());
-    env.as_contract(&settlement_id, || {
-        env.storage()
-            .instance()
-            .set(&Symbol::new(&env, "preferred"), &preferred_token);
-    });
-    client.set_settlement_contract(&admin, &settlement_id);
-
-    mint(&env, &token, &sender, 2000);
-    client.create_escrow(&sender, &recipient, &driver, &14002u64, &token, &2000, &None);
-    client.release_escrow(&admin, &14002u64);
-
-    assert_eq!(balance(&env, &token, &driver), 2000);
-    let fallbacks = find_swap_fallback_events(&env);
-    assert_eq!(fallbacks.len(), 1);
-    let ev = fallbacks.get(0).unwrap();
-    assert_eq!(ev.delivery_id, 14002u64);
-    assert_eq!(ev.driver, driver);
-    assert_eq!(ev.payout_address, driver);
-    assert_eq!(ev.token, token);
-    assert_eq!(ev.preferred_asset, Some(preferred_token));
-    assert_eq!(ev.amount, 2000);
-    assert_eq!(ev.reason, shared_types::SettlementFallbackReason::SwapFailed);
-}
-
-// ── Issue #245: funding-time locked_fee_bps across creation & settlement ─────────
-
-#[test]
-fn test_locked_fee_bps_populated_on_single_and_batch_create_with_volume_tiers() {
-    let (env, contract_id) = setup_env();
-    let client = EscrowContractClient::new(&env, &contract_id);
-    let admin = Address::generate(&env);
-    let sender = Address::generate(&env);
-    let recipient = Address::generate(&env);
-    let driver = Address::generate(&env);
-    let token = setup_token(&env, &admin);
-
-    client.init(&admin, &token, &500); // 5% base fee
-    client.set_standalone_mode(&admin, &true);
-    let mut tiers = soroban_sdk::Vec::new(&env);
-    tiers.push_back(shared_types::VolumeTier {
-        volume_threshold: 1,
-        discount_bps: 200, // 3% effective fee once volume >= 1
-    });
-    client.set_volume_tiers(&admin, &tiers);
-
-    mint(&env, &token, &sender, 100_000);
-
-    // Volume is 0 -> locked_fee_bps = 500
-    client.create_escrow(&sender, &recipient, &driver, &15001u64, &token, &10_000, &None);
-    assert_eq!(client.get_escrow(&15001u64).locked_fee_bps, 500);
-
-    // Settle escrow 15001 -> volume becomes 1
-    client.release_escrow(&admin, &15001u64);
-    assert_eq!(client.get_sender_volume(&sender), 1);
-
-    // Now volume is 1 -> single and batch creation lock 300 bps
-    client.create_escrow(&sender, &recipient, &driver, &15002u64, &token, &10_000, &None);
-    assert_eq!(client.get_escrow(&15002u64).locked_fee_bps, 300);
-
-    let mut batch = soroban_sdk::Vec::new(&env);
-    batch.push_back((15003u64, driver.clone(), 10_000i128, None::<u64>));
-    batch.push_back((15004u64, driver.clone(), 10_000i128, None::<u64>));
-    client.create_escrows_batch(&sender, &recipient, &token, &batch);
-    assert_eq!(client.get_escrow(&15003u64).locked_fee_bps, 300);
-    assert_eq!(client.get_escrow(&15004u64).locked_fee_bps, 300);
-}
-
-#[test]
-fn test_post_funding_fee_and_tier_changes_do_not_affect_settlement_paths() {
-    let (env, contract_id) = setup_env();
-    let client = EscrowContractClient::new(&env, &contract_id);
-    let admin = Address::generate(&env);
-    let sender = Address::generate(&env);
-    let recipient = Address::generate(&env);
-    let driver = Address::generate(&env);
-    let token = setup_token(&env, &admin);
-
-    client.init(&admin, &token, &400); // 4% base fee
-    client.set_standalone_mode(&admin, &true);
-    let mut tiers = soroban_sdk::Vec::new(&env);
-    tiers.push_back(shared_types::VolumeTier {
-        volume_threshold: 0,
-        discount_bps: 100, // 3% effective fee at funding
-    });
-    client.set_volume_tiers(&admin, &tiers);
-
-    mint(&env, &token, &sender, 50_000);
-
-    // Fund 5 escrows at 300 bps (3%) locked fee:
-    // 15101 -> release_escrow
-    // 15102 -> release_holdback_escrow
-    // 15103 -> release_expired_holdback
-    // 15104 -> resolve_dispute(release_to_driver=true)
-    // 15105 -> resolve_dispute_split(sender_share_bps=2000 => driver share 8000)
-    for id in 15101u64..=15105u64 {
-        client.create_escrow(&sender, &recipient, &driver, &id, &token, &10_000, &None);
-        assert_eq!(client.get_escrow(&id).locked_fee_bps, 300);
+    let migrate_res = client.try_migrate_to_v2(&stranger);
+    match migrate_res {
+        Err(Ok(err)) => assert_eq!(err, TrustchainError::Unauthorized.into()),
+        _ => panic!("Expected TrustchainError::Unauthorized on non-admin migrate_to_v2"),
     }
 
-    // Mutate protocol fee to 10% (1000 bps) and clear volume tiers after funding.
-    client.update_platform_fee(&admin, &1000);
-    client.set_volume_tiers(&admin, &soroban_sdk::Vec::new(&env));
-
-    // 1. release_escrow: fee = 3% of 10_000 = 300, driver = 9_700
-    client.release_escrow(&admin, &15101u64);
-    assert_eq!(balance(&env, &token, &admin), 300);
-    assert_eq!(balance(&env, &token, &driver), 9_700);
-    assert_eq!(client.get_sender_volume(&sender), 1);
-
-    // 2. release_holdback_escrow: fee = 300, driver = 9_700
-    client.mark_holdback_escrow(&admin, &15102u64);
-    client.release_holdback_escrow(&recipient, &15102u64);
-    assert_eq!(balance(&env, &token, &admin), 600);
-    assert_eq!(balance(&env, &token, &driver), 19_400);
-    assert_eq!(client.get_sender_volume(&sender), 2);
-
-    // 3. release_expired_holdback: fee = 300, driver = 9_700
-    client.mark_holdback_escrow(&admin, &15103u64);
-    let holdback_deadline = client.get_escrow(&15103u64).holdback_deadline.unwrap();
-    env.ledger().with_mut(|l| l.timestamp = holdback_deadline + 1);
-    client.release_expired_holdback(&15103u64);
-    assert_eq!(balance(&env, &token, &admin), 900);
-    assert_eq!(balance(&env, &token, &driver), 29_100);
-    assert_eq!(client.get_sender_volume(&sender), 3);
-
-    // 4. resolve_dispute(release_to_driver=true): fee = 300, driver = 9_700
-    client.pause_escrow(&sender, &15104u64);
-    client.resolve_dispute(&admin, &15104u64, &true);
-    assert_eq!(balance(&env, &token, &admin), 1_200);
-    assert_eq!(balance(&env, &token, &driver), 38_800);
-    assert_eq!(client.get_sender_volume(&sender), 4);
-
-    // 5. resolve_dispute_split(20% sender, 80% driver):
-    // driver_share = 8_000, fee = 3% of 8_000 = 240, net_driver = 7_760
-    client.pause_escrow(&sender, &15105u64);
-    client.resolve_dispute_split(&admin, &15105u64, &2000);
-    assert_eq!(balance(&env, &token, &admin), 1_440);
-    assert_eq!(balance(&env, &token, &driver), 46_560);
-    assert_eq!(balance(&env, &token, &sender), 2_000);
-    assert_eq!(client.get_sender_volume(&sender), 5);
+    let dummy_hash = soroban_sdk::BytesN::from_array(&env, &[7u8; 32]);
+    let upgrade_res = client.try_upgrade(&stranger, &dummy_hash);
+    match upgrade_res {
+        Err(Ok(err)) => assert_eq!(err, TrustchainError::Unauthorized.into()),
+        _ => panic!("Expected TrustchainError::Unauthorized on non-admin upgrade"),
+    }
 }

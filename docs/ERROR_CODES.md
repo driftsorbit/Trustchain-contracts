@@ -1,9 +1,6 @@
-# Error Code Reference
+# Error Codes
 
-Canonical, single-source-of-truth reference for every `#[contracterror]` enum in the
-Trustchain workspace. `docs/API.md`'s "Error Codes by Contract" section links here rather
-than maintaining a second copy — update this file when an error variant is added,
-removed, or renumbered, and both docs stay accurate.
+## Settlement Contract (`SettlementError`)
 
 ## Why this file exists
 
@@ -35,6 +32,7 @@ define no local error enum and raise only the shared `TrustchainError` below.
 | 13 | `TimelockNotElapsed` | A requested timelocked operation was attempted before its delay elapsed. |
 | 14 | `NoPendingContractChange` | A peer-contract `confirm_*` call was made with no proposal pending. |
 | 15 | `ContractChangeTimelockNotElapsed` | A peer-contract change was confirmed before its three-day review period elapsed. |
+| 16 | `InvalidAddress` | An initializer or configuration address is invalid (e.g. the contract's own address or a duplicate peer address). |
 
 Note: codes `7` and `10` are intentionally unused gaps left by prior variant removals —
 they are not reserved for anything and should not be inferred to mean "no error."
@@ -55,6 +53,7 @@ they are not reserved for anything and should not be inferred to mean "no error.
 | 15 | `ContractChangeTimelockNotElapsed` | Peer-contract change confirmed before its review period ended. |
 | 16 | `InvalidState` | Holdback window outside its permitted range. |
 | 17 | `DeliveryContractNotConfigured` | Escrow creation attempted with no active delivery contract while standalone mode is off. |
+| 18 | `ArithmeticOverflow` | A checked arithmetic operation (fee calculation, locked-total computation, or batch liability addition) overflowed. |
 
 Shared failures such as `InvalidState`, `DeliveryNotFound`, `InsufficientFunds`,
 `DuplicateDelivery`, `TimelockNotElapsed`, `Unauthorized`, `NotInitialized`, and
@@ -72,6 +71,9 @@ Shared failures such as `InvalidState`, `DeliveryNotFound`, `InsufficientFunds`,
 | 7 | `InvalidIndexKind` | `get_deliveries_page` was called with an unknown index kind. |
 | 8 | `EscrowPartyMismatch` | `confirm_delivery` found the escrow bound to a different driver, sender, or recipient than the delivery. |
 | 9 | `IdentityNotConfigured` | `assign_driver` ran with no identity contract configured and no-identity mode not enabled (or `require_kyc` set). |
+| 10 | `TransitAlreadyStarted` | `cancel_delivery` was called after the delivery had already entered `InTransit`. |
+| 11 | `EscrowDriverMismatch` | `assign_driver` found a pre-funded escrow bound to a different driver than the one being assigned. |
+| 12 | `EscrowMismatch` | `mark_in_transit` found the escrow binding does not match the delivery being transitioned. |
 
 Shared failures such as `InvalidState`, `Unauthorized`, `DeliveryNotFound`, and
 `NotInitialized` use `TrustchainError`.
@@ -109,15 +111,7 @@ Shared failures such as `AlreadyInitialized`, `NotInitialized`, `Unauthorized`, 
 | 5 | `InsufficientSwapBalance` | Settlement does not hold the requested input amount. |
 | 6 | `SwapInputNotConsumed` | Router did not consume the exact approved input amount. |
 | 7 | `InvalidSwapDeadline` | Swap deadline is expired or exceeds the 300-second window. |
-| 8 | `InvalidPreferenceToken` | `set_driver_preference` target is not a deployed token contract. |
-
-## Contracts with no local error enum
-
-`dispute_resolution_contract` and `identity_reputation_contract` raise `TrustchainError`
-exclusively — look up any error code they return in the shared table above.
-
-## Interpreting a raw error
-
-Given `Error(Contract, #N)`, identify which contract's invocation raised it. Resolve
-contract-specific errors against that contract's table; shared `TrustchainError` errors use
-the same code mapping in every contract.
+| 8 | `InvalidPreferenceToken` | Preference token is invalid. |
+| 9 | `SwapAlreadySettled` | Swap has already been settled (replay detected). |
+| 10 | `PreferenceMismatch` | Swap preference does not match the settlement preference. |
+| 11 | `InvalidSwapRecipient` | Swap recipient address is invalid. |

@@ -7,8 +7,8 @@ use shared_types::{
 };
 use soroban_sdk::{
     auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation},
-    contract, contracterror, contractimpl, contracttype, panic_with_error, token, Address, Env,
-    IntoVal, Symbol,
+    contract, contracterror, contractimpl, contracttype, panic_with_error, token, Address, BytesN,
+    Env, IntoVal, Symbol,
 };
 
 pub mod constants {
@@ -356,11 +356,23 @@ fn validate_token_contract(env: &Env, token: &Address) {
     }
 }
 
-fn get_effective_fee_bps(env: &Env, base_fee_bps: u32, sender_volume: u32) -> u32 {
+/// Load `DataKey::VolumeTiers` from persistent storage, extending its TTL
+/// when present so active fee lookups keep the schedule alive.
+fn load_volume_tiers(env: &Env) -> Option<soroban_sdk::Vec<VolumeTier>> {
     let tiers: Option<soroban_sdk::Vec<VolumeTier>> =
         env.storage().persistent().get(&DataKey::VolumeTiers);
+    if tiers.is_some() {
+        env.storage().persistent().extend_ttl(
+            &DataKey::VolumeTiers,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
+    }
+    tiers
+}
 
-    if let Some(tier_list) = tiers {
+fn get_effective_fee_bps(env: &Env, base_fee_bps: u32, sender_volume: u32) -> u32 {
+    if let Some(tier_list) = load_volume_tiers(env) {
         for i in (0..tier_list.len()).rev() {
             if let Some(tier) = tier_list.get(i) {
                 if sender_volume >= tier.volume_threshold {
@@ -585,7 +597,7 @@ fn payout_driver(
         // being indistinguishable from a completed transfer (Issue #291).
         env.events().publish(
             (Symbol::new(&env, "escrow_payout_skipped"),),
-            (driver.clone(), amount),
+            (delivery_id, driver.clone(), amount),
         );
         return;
     }
@@ -820,22 +832,26 @@ fn save_escrow(env: &Env, delivery_id: u64, record: &EscrowRecord) {
         ttl::LEDGER_TTL_EXTEND_TO,
     );
     extend_payout_snapshot_ttl(env, delivery_id);
+    extend_instance_ttl(env);
+}
+
+fn try_load_escrow(env: &Env, delivery_id: u64) -> Option<EscrowRecord> {
+    let key = escrow_key(delivery_id);
+    let record: Option<EscrowRecord> = env.storage().persistent().get(&key);
+    if record.is_some() {
+        env.storage().persistent().extend_ttl(
+            &key,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
+        extend_payout_snapshot_ttl(env, delivery_id);
+    }
+    record
 }
 
 fn load_escrow(env: &Env, delivery_id: u64) -> EscrowRecord {
-    let key = escrow_key(delivery_id);
-    let record: EscrowRecord = env
-        .storage()
-        .persistent()
-        .get(&key)
-        .unwrap_or_else(|| panic_with_error!(env, TrustchainError::DeliveryNotFound));
-    env.storage().persistent().extend_ttl(
-        &key,
-        ttl::LEDGER_TTL_THRESHOLD,
-        ttl::LEDGER_TTL_EXTEND_TO,
-    );
-    extend_payout_snapshot_ttl(env, delivery_id);
-    record
+    try_load_escrow(env, delivery_id)
+        .unwrap_or_else(|| panic_with_error!(env, TrustchainError::DeliveryNotFound))
 }
 
 /// Persist the funding-time fleet payout route for an escrow.
@@ -914,6 +930,11 @@ enum DataKey {
     /// permissionlessly. Falls back to `DEFAULT_HOLDBACK_WINDOW_SECONDS`
     /// when unset (Issue #192).
     HoldbackWindow,
+    /// SHA-256 hash of the currently active WASM binary recorded by `upgrade`.
+    CurrentWasmHash,
+    /// SHA-256 hash of the previous WASM binary recorded by `upgrade`,
+    /// enabling operators to query the rollback target on-chain.
+    PreviousWasmHash,
 }
 
 const INDEX_PAGE: u32 = 64;
@@ -983,24 +1004,26 @@ fn index_page(env: &Env, owner: Address, kind: u32, offset: u32, limit: u32) -> 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum EscrowError {
-    InvalidFee = 5,
-    InvalidToken = 6,
-    InvalidAmount = 7,
-    NoPendingSettlementChange = 8,
-    InvalidDriver = 10,
-    InvalidParties = 11,
+    // Discriminants start at 300 to avoid any overlap with
+    // shared_types::TrustchainError (1..=15).
+    InvalidFee = 300,
+    InvalidToken = 301,
+    InvalidAmount = 302,
+    NoPendingSettlementChange = 303,
+    InvalidDriver = 304,
+    InvalidParties = 305,
     /// A batch operation (`create_escrows_batch`) exceeded `MAX_BATCH_SIZE`.
-    BatchTooLarge = 12,
-    InvalidSlippageTolerance = 13,
+    BatchTooLarge = 306,
+    InvalidSlippageTolerance = 307,
     /// No peer-contract address change is waiting for confirmation.
-    NoPendingContractChange = 14,
+    NoPendingContractChange = 308,
     /// A peer-contract address change is still within its review period.
-    ContractChangeTimelockNotElapsed = 15,
+    ContractChangeTimelockNotElapsed = 309,
     /// A configuration value is outside its permitted range.
-    InvalidState = 16,
+    InvalidState = 310,
     /// Escrow creation was attempted with no active delivery contract while
     /// standalone mode is disabled.
-    DeliveryContractNotConfigured = 17,
+    DeliveryContractNotConfigured = 311,
 }
 
 #[contracttype]
@@ -1026,6 +1049,22 @@ pub struct ProtocolInitialized {
     pub token: Address,
     pub platform_fee_bps: u32,
     pub protocol_version: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgraded {
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
+    pub protocol_version: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProtocolMigrated {
+    pub admin: Address,
+    pub from_version: u32,
+    pub to_version: u32,
 }
 
 #[contracttype]
@@ -2397,8 +2436,13 @@ impl EscrowContract {
         let (driver_amount, platform_fee) = settle_holdback_escrow(&env, delivery_id, record);
 
         env.events().publish(
-            (events::escrow_released(&env), delivery_id),
-            (driver, driver_amount, platform_fee),
+            (events::escrow_released(&env),),
+            shared_types::EscrowReleasedEvent {
+                delivery_id,
+                driver,
+                amount: driver_amount,
+                platform_fee,
+            },
         );
     }
 
@@ -2498,18 +2542,11 @@ impl EscrowContract {
     /// created before a driver is assigned, so the assignment is the point
     /// where the two must be reconciled.
     pub fn get_escrow_driver(env: Env, delivery_id: u64) -> Option<Address> {
-        env.storage()
-            .persistent()
-            .get::<_, EscrowRecord>(&escrow_key(delivery_id))
-            .map(|record| record.driver)
+        try_load_escrow(&env, delivery_id).map(|record| record.driver)
     }
 
     pub fn get_escrow(env: Env, delivery_id: u64) -> EscrowRecord {
-        let key = escrow_key(delivery_id);
-        env.storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| panic_with_error!(env, TrustchainError::DeliveryNotFound))
+        load_escrow(&env, delivery_id)
     }
 
     /// Dispute-contract entry point for freezing an escrow's funds.
@@ -2688,7 +2725,7 @@ impl EscrowContract {
 
         env.events().publish(
             (Symbol::new(&env, "untracked_balance_swept"),),
-            (token.clone(), untracked_balance, recipient),
+            (admin, token.clone(), untracked_balance, recipient),
         );
 
         untracked_balance
@@ -2708,22 +2745,111 @@ impl EscrowContract {
             ttl::LEDGER_TTL_THRESHOLD,
             ttl::LEDGER_TTL_EXTEND_TO,
         );
+        extend_instance_ttl(&env);
         env.events().publish(
             (Symbol::new(&env, "volume_tiers_updated"),),
-            (admin, tiers.len()),
+            (admin, tiers),
         );
     }
 
     pub fn get_volume_tiers(env: Env) -> soroban_sdk::Vec<VolumeTier> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::VolumeTiers)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env))
+        load_volume_tiers(&env).unwrap_or_else(|| soroban_sdk::Vec::new(&env))
     }
 
     pub fn get_sender_volume(env: Env, sender: Address) -> u32 {
         let key = DataKey::SenderVolume(sender);
-        env.storage().persistent().get(&key).unwrap_or(0)
+        match env.storage().persistent().get::<_, u32>(&key) {
+            Some(volume) => {
+                env.storage().persistent().extend_ttl(
+                    &key,
+                    ttl::LEDGER_TTL_THRESHOLD,
+                    ttl::LEDGER_TTL_EXTEND_TO,
+                );
+                volume
+            }
+            None => 0,
+        }
+    }
+
+    /// Upgrade the contract WASM in-place at the current contract address.
+    ///
+    /// Preserves all live `EscrowRecord` entries, token balances, `TotalLocked`
+    /// accounting, and peer-contract references (`DeliveryContract`,
+    /// `DisputeResolutionContract`, `SettlementContract`,
+    /// `FleetManagementContract`, `IdentityReputationContract`).
+    ///
+    /// Requires admin authorization. Records `PreviousWasmHash` (when a prior
+    /// `CurrentWasmHash` is present) and `CurrentWasmHash` so operators can
+    /// inspect the rollback target on-chain.
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
+    pub fn upgrade(env: Env, admin: Address, new_wasm_hash: BytesN<32>) {
+        require_admin(&env, &admin);
+        admin.require_auth();
+
+        if let Some(current_hash) = env
+            .storage()
+            .instance()
+            .get::<_, BytesN<32>>(&DataKey::CurrentWasmHash)
+        {
+            env.storage()
+                .instance()
+                .set(&DataKey::PreviousWasmHash, &current_hash);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::CurrentWasmHash, &new_wasm_hash);
+
+        let protocol_version = load_protocol_config(&env).protocol_version;
+        extend_instance_ttl(&env);
+
+        env.events().publish(
+            (Symbol::new(&env, "contract_upgraded"),),
+            ContractUpgraded {
+                admin,
+                new_wasm_hash: new_wasm_hash.clone(),
+                protocol_version,
+            },
+        );
+
+        env.deployer().update_current_contract_wasm(new_wasm_hash);
+    }
+
+    /// Migrate on-chain protocol state to version 2 without disturbing active
+    /// escrow records, locked balances, or peer-contract references.
+    ///
+    /// Requires admin authorization and fails with `EscrowError::InvalidState`
+    /// if the protocol version is already `>= 2`.
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
+    pub fn migrate_to_v2(env: Env, admin: Address) {
+        require_admin(&env, &admin);
+        admin.require_auth();
+
+        let mut config = load_protocol_config(&env);
+        if config.protocol_version >= 2 {
+            panic_with_error!(&env, EscrowError::InvalidState);
+        }
+
+        let from_version = config.protocol_version;
+        config.protocol_version = 2;
+        save_protocol_config(&env, &config);
+        extend_instance_ttl(&env);
+
+        env.events().publish(
+            (Symbol::new(&env, "protocol_migrated"),),
+            ProtocolMigrated {
+                admin,
+                from_version,
+                to_version: 2,
+            },
+        );
+    }
+
+    pub fn get_current_wasm_hash(env: Env) -> Option<BytesN<32>> {
+        env.storage().instance().get(&DataKey::CurrentWasmHash)
+    }
+
+    pub fn get_previous_wasm_hash(env: Env) -> Option<BytesN<32>> {
+        env.storage().instance().get(&DataKey::PreviousWasmHash)
     }
 }
 

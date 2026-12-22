@@ -8,6 +8,9 @@ export interface InitParams {
   disputeResolutionLimit: bigint;
 }
 
+/** Disambiguated alias for the dispute resolution contract's `InitParams`. */
+export type DisputeInitParams = InitParams;
+
 export interface AddAdminParams {
   caller: string;
   newAdmin: string;
@@ -63,6 +66,12 @@ export interface SetDisputeReputationPenaltyParams {
  */
 export const MAX_DISPUTE_REPUTATION_ADJUSTMENT = 50;
 
+/**
+ * Maximum number of dispute IDs returned per call to `get_disputes_page`
+ * in `dispute_resolution_contract/lib.rs` (`limit.min(100)`).
+ */
+export const MAX_DISPUTES_PAGE_SIZE = 100;
+
 export interface SetDisputeReputationRewardParams {
   caller: string;
   reward: number;
@@ -87,6 +96,9 @@ export interface RaiseDisputeParams {
   caller: string;
   deliveryId: bigint;
 }
+
+/** Disambiguated alias for the dispute resolution contract's `RaiseDisputeParams`. */
+export type DisputeRaiseDisputeParams = RaiseDisputeParams;
 
 export interface AddEvidenceHashParams {
   caller: string;

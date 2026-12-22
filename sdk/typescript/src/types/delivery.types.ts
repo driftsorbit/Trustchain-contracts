@@ -23,7 +23,7 @@ import { DeliveryStatus, DriverStatus, EscrowStatus } from './common.types';
  */
 export enum DeliveryErrorCode {
   /** The requested state transition is not permitted by the delivery state machine. */
-  InvalidState = 1,
+  InvalidState = 5,
   /** Delivery metadata failed validation (empty origin/destination, invalid weight, etc.). */
   InvalidMetadata = 2,
   /** A batch operation exceeded the maximum allowed batch size. */
@@ -62,13 +62,27 @@ export const DeliveryErrorCodes = {
   InvalidParties: 5,
   EscrowNotLocked: 6,
   InvalidIndexKind: 7,
+  EscrowPartyMismatch: 8,
+  IdentityNotConfigured: 9,
 } as const;
 
 export interface CreateDeliveryParams {
   sender: string;
   recipient: string;
-  deliveryId: bigint;
   metadata: DeliveryMetadata;
+}
+
+export interface CreateDeliveriesBatchParams {
+  sender: string;
+  recipient: string;
+  deliveries: Array<{
+    metadata: DeliveryMetadata;
+  }>;
+}
+
+export interface SetRequireKycParams {
+  admin: string;
+  required: boolean;
 }
 
 export enum CargoCategory {
@@ -185,6 +199,8 @@ export interface DeliveryEscrowState {
   disputedBy?: string;
   disputedAt?: number;
   holdbackStartedAt?: number;
+  holdbackDeadline?: number | bigint;
+  lockedFeeBps: number;
   fleetId?: bigint;
 }
 
@@ -218,6 +234,6 @@ export interface DeliveryInTransitEvent {
 
 export interface DeliveryCancelledEvent {
   deliveryId: bigint;
-  reason?: string;
-  timestamp: number;
+  sender: string;
+  refundAmount: bigint;
 }

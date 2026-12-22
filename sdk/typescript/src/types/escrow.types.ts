@@ -15,6 +15,11 @@ export const EscrowErrorCodes = {
   InvalidParties: 11,
   BatchTooLarge: 12,
   InvalidSlippageTolerance: 13,
+  NoPendingContractChange: 14,
+  ContractChangeTimelockNotElapsed: 15,
+  InvalidState: 16,
+  DeliveryContractNotConfigured: 17,
+  ArithmeticOverflow: 18,
 } as const;
 
 /**
@@ -32,6 +37,9 @@ export interface InitParams {
   token: string;
   platformFeeBps: number;
 }
+
+/** Disambiguated alias for the escrow `InitParams` interface. */
+export type EscrowInitParams = InitParams;
 
 export interface UpdatePlatformFeeParams {
   admin: string;
@@ -85,6 +93,9 @@ export interface RaiseDisputeParams {
   caller: string;
   deliveryId: bigint;
 }
+
+/** Disambiguated alias for the escrow `RaiseDisputeParams` interface. */
+export type EscrowRaiseDisputeParams = RaiseDisputeParams;
 
 export interface ResolveDisputeParams {
   caller: string;

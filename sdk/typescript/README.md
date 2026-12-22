@@ -6,8 +6,32 @@ Typed SDK for interacting with Trustchain-contracts on Stellar Soroban.
 
 ## Installation
 
+> **Note:** `@trustchain/sdk` is currently marked `"private": true` in
+> [`package.json`](package.json) and is **not** published to the public npm
+> registry. `npm install @trustchain/sdk` from the registry will fail until a
+> public release is published.
+
+Install the SDK from a local checkout of this repository:
+
 ```bash
-npm install @trustchain/sdk
+# 1. Clone the repository and build the SDK using the committed lockfile
+git clone https://github.com/suplex-deal/Trustchain-contracts.git
+cd Trustchain-contracts/sdk/typescript
+npm ci
+npm run build
+
+# 2. In your consuming TypeScript/Node.js project, install from the local path:
+npm install /path/to/Trustchain-contracts/sdk/typescript
+```
+
+Or reference it directly in your consuming project's `package.json`:
+
+```json
+{
+  "dependencies": {
+    "@trustchain/sdk": "file:../Trustchain-contracts/sdk/typescript"
+  }
+}
 ```
 
 > **Working on the SDK in this repo (contributors):** don't run `npm install`
@@ -510,7 +534,9 @@ contract rejects it with `InvalidState`.
 
 ##### `getDisputesPage(page: number, pageSize: number): Promise<bigint[]>`
 Read one page of the append-only dispute index (delivery IDs, ordered by raise
-time). The contract caps a page at 100 entries.
+time). `page` must be a non-negative integer and `pageSize` must be an integer in
+`1..=100` (`MAX_DISPUTES_PAGE_SIZE`); out-of-range values are rejected before RPC
+so consecutive pages never skip IDs.
 
 ##### `getDisputeCount(): Promise<number>`
 Total number of disputes ever recorded. This is the exact length of the index

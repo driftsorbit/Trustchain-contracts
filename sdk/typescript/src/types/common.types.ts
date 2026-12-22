@@ -4,6 +4,12 @@ import { Keypair } from '@stellar/stellar-sdk';
  * Common types shared across Trustchain-contracts
  */
 
+/**
+ * A signing capability accepted by SDK clients. Defaults to a Stellar
+ * `Keypair`, but any object exposing the same signing surface is accepted.
+ */
+export type Signer = Keypair;
+
 export enum EscrowStatus {
   Locked = 'Locked',
   Holdback = 'Holdback',
@@ -19,6 +25,7 @@ export enum DeliveryStatus {
   InTransit = 'InTransit',
   Delivered = 'Delivered',
   Disputed = 'Disputed',
+  Resolved = 'Resolved',
   Cancelled = 'Cancelled',
 }
 
@@ -52,6 +59,24 @@ export enum DriverStatus {
   Suspended = 'Suspended',
 }
 
+/**
+ * Decode a raw driver-status value into a known `DriverStatus` variant.
+ *
+ * Fails closed: only explicitly supported variants decode; any other value
+ * (including `null`, malformed strings, or future variants) throws rather than
+ * being interpreted as an active driver.
+ */
+export function decodeDriverStatus(value: unknown): DriverStatus {
+  switch (value) {
+    case DriverStatus.Active:
+      return DriverStatus.Active;
+    case DriverStatus.Suspended:
+      return DriverStatus.Suspended;
+    default:
+      throw new Error(`Unknown driver status: ${String(value)}`);
+  }
+}
+
 export interface ProtocolConfig {
   token: string;
   platformFeeBps: number;
@@ -60,7 +85,7 @@ export interface ProtocolConfig {
 }
 
 export interface EscrowRecord {
-  deliveryId: number;
+  deliveryId: bigint;
   sender: string;
   recipient: string;
   driver: string;
@@ -78,6 +103,15 @@ export interface EscrowRecord {
    * `release_expired_holdback` becomes available.
    */
   holdbackStartedAt?: number;
+  /**
+   * Snapshotted holdback release deadline (`holdback_deadline: Option<u64>`),
+   * set when the escrow enters the `Holdback` state.
+   */
+  holdbackDeadline?: number | bigint;
+  /**
+   * Fee rate in basis points locked at escrow creation (`locked_fee_bps: u32`).
+   */
+  lockedFeeBps: number;
 }
 
 export interface PartyAddresses {
@@ -154,16 +188,21 @@ export const ErrorCodes = {
   InsufficientFunds: 6,
   DuplicateDelivery: 8,
   ProviderNotFound: 9,
+  InvalidAddress: 10,
   ProtocolPaused: 11,
   LimitExceeded: 12,
   TimelockNotElapsed: 13,
   NoPendingContractChange: 14,
   ContractChangeTimelockNotElapsed: 15,
+  InvalidAddress: 16,
 } as const;
 
 export interface ContractInvokeOptions {
   networkPassphrase?: string;
+  /** Preferred Soroban RPC URL. */
   serverUrl?: string;
+  /** Alias accepted for backward compatibility; `serverUrl` takes precedence. */
+  rpcUrl?: string;
   /** RPC request timeout in milliseconds. */
   timeout?: number;
   timeoutSeconds?: number;

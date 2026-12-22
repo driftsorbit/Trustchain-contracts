@@ -21,4 +21,6 @@ proptest = "1"
 # pattern already used by dispute_resolution_contract.
 delivery_contract = { path = "../delivery_contract" }
 dispute_resolution_contract = { path = "../dispute_resolution_contract" }
+fleet_management_contract = { path = "../fleet_management_contract" }
 identity_reputation_contract = { path = "../identity_reputation_contract" }
+settlement_contract = { path = "../settlement_contract" }

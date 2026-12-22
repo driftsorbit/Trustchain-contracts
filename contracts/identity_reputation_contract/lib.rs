@@ -22,10 +22,15 @@ pub enum DataKey {
     UserProfile(Address),
     DriverProfile(Address),
     AuthorizedContract(Address),
+    /// Pending timelocked allowlist grant queued by `set_authorized_contract`
+    /// for the given address. Becomes effective after `confirm_authorized_contract`.
+    PendingAuthorizedGrant(Address),
     DeliveryContract,
     PendingDeliveryContract,
     DisputeContract,
+    PendingDisputeContract,
     EscrowContract,
+    PendingEscrowContract,
     ReputationConfig,
     /// Marks a `(driver, delivery_id)` pair as already credited so a delivery
     /// can only ever award reputation once (Issue #118).
@@ -63,16 +68,25 @@ const DEFAULT_HEAVY_CARGO_POINTS: u32 = 3;
 const DEFAULT_FRAGILE_POINTS: u32 = 2;
 
 fn require_escrow_not_paused(env: &Env) {
-    let delivery_contract: Address = env
+    let escrow_contract: Address = if let Some(escrow) = env
         .storage()
         .instance()
-        .get(&DataKey::DeliveryContract)
-        .unwrap_or_else(|| panic_with_error!(env, TrustchainError::NotInitialized));
-    let escrow_contract: Address = env.invoke_contract(
-        &delivery_contract,
-        &soroban_sdk::Symbol::new(env, "get_escrow_contract"),
-        soroban_sdk::vec![env],
-    );
+        .get::<_, Address>(&DataKey::EscrowContract)
+    {
+        escrow
+    } else {
+        let delivery_contract: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::DeliveryContract)
+            .unwrap_or_else(|| panic_with_error!(env, TrustchainError::NotInitialized));
+        env.invoke_contract(
+            &delivery_contract,
+            &soroban_sdk::Symbol::new(env, "get_escrow_contract"),
+            soroban_sdk::vec![env],
+        )
+    };
+
     let paused: bool = env.invoke_contract(
         &escrow_contract,
         &soroban_sdk::Symbol::new(env, "is_paused"),
@@ -80,6 +94,27 @@ fn require_escrow_not_paused(env: &Env) {
     );
     if paused {
         panic_with_error!(env, TrustchainError::ProtocolPaused);
+    }
+}
+
+/// Extend the contract instance storage TTL so configuration and governance
+/// entries remain live during onboarding, moderation, or quiet periods.
+fn extend_instance_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
+}
+
+/// Reject self-referential or admin-colliding addresses in peer and allowlist
+/// setters (Issue #281).
+fn validate_peer_address(env: &Env, candidate: &Address) {
+    if *candidate == env.current_contract_address() {
+        panic_with_error!(env, TrustchainError::InvalidAddress);
+    }
+    if let Some(admin) = env.storage().instance().get::<_, Address>(&StorageKey::Admin) {
+        if *candidate == admin {
+            panic_with_error!(env, TrustchainError::InvalidAddress);
+        }
     }
 }
 
@@ -91,9 +126,7 @@ fn renew_authorized_contract(env: &Env, contract_addr: &Address) {
         ttl::LEDGER_TTL_THRESHOLD,
         ttl::LEDGER_TTL_EXTEND_TO,
     );
-    env.storage()
-        .instance()
-        .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
+    extend_instance_ttl(env);
 }
 
 /// Require that `caller` holds an `AuthorizedContract` grant, and renew the
@@ -193,7 +226,95 @@ impl IdentityReputationContract {
             .unwrap_or_else(|| panic_with_error!(&env, TrustchainError::NotInitialized))
     }
 
+    /// Propose a new administrator for a two-step handover (Issue #281).
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
+    pub fn propose_admin(env: Env, current_admin: Address, new_admin: Address) {
+        current_admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&StorageKey::Admin)
+            .unwrap_or_else(|| panic_with_error!(&env, TrustchainError::NotInitialized));
+        if stored_admin != current_admin {
+            panic_with_error!(&env, TrustchainError::Unauthorized);
+        }
+        if new_admin == env.current_contract_address() || new_admin == stored_admin {
+            panic_with_error!(&env, TrustchainError::InvalidAddress);
+        }
+        env.storage()
+            .instance()
+            .set(&StorageKey::PendingAdmin, &new_admin);
+        extend_instance_ttl(&env);
+        env.events()
+            .publish((events::admin_proposed(&env),), (current_admin, new_admin));
+    }
+
+    /// Cancel an active pending administrator proposal (Issue #281).
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
+    pub fn cancel_admin_proposal(env: Env, current_admin: Address) {
+        current_admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&StorageKey::Admin)
+            .unwrap_or_else(|| panic_with_error!(&env, TrustchainError::NotInitialized));
+        if stored_admin != current_admin {
+            panic_with_error!(&env, TrustchainError::Unauthorized);
+        }
+        let pending_admin: Address = env
+            .storage()
+            .instance()
+            .get(&StorageKey::PendingAdmin)
+            .unwrap_or_else(|| panic_with_error!(&env, TrustchainError::InvalidState));
+        env.storage().instance().remove(&StorageKey::PendingAdmin);
+        extend_instance_ttl(&env);
+        env.events().publish(
+            (events::admin_proposal_cancelled(&env),),
+            (current_admin, pending_admin),
+        );
+    }
+
+    /// Accept a pending administrator handover (Issue #281).
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
+    pub fn accept_admin(env: Env, new_admin: Address) {
+        new_admin.require_auth();
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&StorageKey::PendingAdmin)
+            .unwrap_or_else(|| panic_with_error!(&env, TrustchainError::InvalidState));
+        if pending != new_admin {
+            panic_with_error!(&env, TrustchainError::Unauthorized);
+        }
+        let old_admin: Address = env
+            .storage()
+            .instance()
+            .get(&StorageKey::Admin)
+            .unwrap_or_else(|| panic_with_error!(&env, TrustchainError::NotInitialized));
+        env.storage().instance().set(&StorageKey::Admin, &new_admin);
+        env.storage().instance().remove(&StorageKey::PendingAdmin);
+        extend_instance_ttl(&env);
+        env.events()
+            .publish((events::admin_transferred(&env),), (old_admin, new_admin));
+    }
+
+    /// Return the pending administrator candidate, if any (Issue #281).
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&StorageKey::PendingAdmin)
+    }
+
     /// Grant or revoke a contract's ability to adjust driver reputation.
+    ///
+    /// **Revocation** (`authorized: false`) takes effect immediately so a
+    /// compromised or retired peer can be cut off without delay.
+    ///
+    /// **Grants** (`authorized: true`) are timelocked: calling this queues a
+    /// `PendingAuthorizedGrant` that becomes effective only after
+    /// `PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS` and a separate
+    /// `confirm_authorized_contract` call.  This prevents a compromised
+    /// admin key from silently whitelisting a malicious contract in a single
+    /// transaction (Issue #278).
+    ///
     /// Publishes `authorized_contract_updated` so allowlist changes are
     /// visible to indexers and monitoring (Issue #465).
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
@@ -207,17 +328,61 @@ impl IdentityReputationContract {
         if !is_admin(&env, &admin) {
             panic_with_error!(&env, TrustchainError::Unauthorized);
         }
-        let key = DataKey::AuthorizedContract(contract_addr.clone());
+        validate_peer_address(&env, &contract_addr);
         if authorized {
-            env.storage().persistent().set(&key, &true);
-            renew_authorized_contract(&env, &contract_addr);
+            // Queue a timelocked grant — the new address cannot call
+            // reputation entry points until `confirm_authorized_contract`
+            // confirms it after the review window.
+            let activates_at = env
+                .ledger()
+                .timestamp()
+                .saturating_add(shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS);
+            env.storage().persistent().set(
+                &DataKey::PendingAuthorizedGrant(contract_addr.clone()),
+                &activates_at,
+            );
+            env.storage().persistent().extend_ttl(
+                &DataKey::PendingAuthorizedGrant(contract_addr.clone()),
+                ttl::LEDGER_TTL_THRESHOLD,
+                ttl::LEDGER_TTL_EXTEND_TO,
+            );
         } else {
+            // Revocation is immediate — no timelock needed.
+            let key = DataKey::AuthorizedContract(contract_addr.clone());
             env.storage().persistent().remove(&key);
         }
+        extend_instance_ttl(&env);
         env.events().publish(
             (events::authorized_contract_updated(&env),),
             (admin, contract_addr, authorized),
         );
+    }
+
+    /// Confirm a pending allowlist grant queued by `set_authorized_contract`.
+    ///
+    /// Any caller may submit the confirmation once the timelock has elapsed;
+    /// the submitter pays the transaction fee but cannot influence the outcome
+    /// (the grant address was fixed at proposal time).
+    #[allow(deprecated)]
+    pub fn confirm_authorized_contract(env: Env, contract_addr: Address) {
+        let pending_key = DataKey::PendingAuthorizedGrant(contract_addr.clone());
+        let activates_at: u64 = env
+            .storage()
+            .persistent()
+            .get(&pending_key)
+            .unwrap_or_else(|| panic_with_error!(&env, TrustchainError::NoPendingContractChange));
+        if env.ledger().timestamp() < activates_at {
+            panic_with_error!(&env, TrustchainError::ContractChangeTimelockNotElapsed);
+        }
+        let key = DataKey::AuthorizedContract(contract_addr.clone());
+        env.storage().persistent().set(&key, &true);
+        env.storage().persistent().extend_ttl(
+            &key,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
+        env.storage().persistent().remove(&pending_key);
+        extend_instance_ttl(&env);
     }
 
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
@@ -247,6 +412,7 @@ impl IdentityReputationContract {
         env.storage()
             .instance()
             .set(&DataKey::ReputationConfig, &config);
+        extend_instance_ttl(&env);
         env.events()
             .publish((events::reputation_config_updated(&env),), (admin, config));
     }
@@ -268,6 +434,7 @@ impl IdentityReputationContract {
         if !is_admin(&env, &admin) {
             panic_with_error!(&env, TrustchainError::Unauthorized);
         }
+        validate_peer_address(&env, &delivery_contract);
         let activates_at = env
             .ledger()
             .timestamp()
@@ -280,10 +447,7 @@ impl IdentityReputationContract {
                 activates_at,
             },
         );
-        env.storage().instance().extend_ttl(
-            ttl::LEDGER_TTL_THRESHOLD,
-            ttl::LEDGER_TTL_EXTEND_TO,
-        );
+        extend_instance_ttl(&env);
         env.events().publish(
             (soroban_sdk::Symbol::new(&env, "delivery_contract_proposed"),),
             (admin, delivery_contract, activates_at),
@@ -342,13 +506,42 @@ impl IdentityReputationContract {
         if !is_admin(&env, &admin) {
             panic_with_error!(&env, TrustchainError::Unauthorized);
         }
+        validate_peer_address(&env, &dispute_contract);
+        let activates_at = env
+            .ledger()
+            .timestamp()
+            .saturating_add(shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS);
+        env.storage().instance().set(
+            &DataKey::PendingDisputeContract,
+            &PendingPeerContractChange {
+                address: dispute_contract.clone(),
+                proposed_by: admin.clone(),
+                activates_at,
+            },
+        );
+        extend_instance_ttl(&env);
+        env.events().publish(
+            (soroban_sdk::Symbol::new(&env, "dispute_contract_proposed"),),
+            (admin, dispute_contract, activates_at),
+        );
+    }
+
+    #[allow(deprecated)]
+    pub fn confirm_dispute_contract(env: Env) {
+        let pending: PendingPeerContractChange = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingDisputeContract)
+            .unwrap_or_else(|| panic_with_error!(&env, TrustchainError::NoPendingContractChange));
+        if env.ledger().timestamp() < pending.activates_at {
+            panic_with_error!(&env, TrustchainError::ContractChangeTimelockNotElapsed);
+        }
         let old_dispute_contract: Option<Address> =
             env.storage().instance().get(&DataKey::DisputeContract);
         if let Some(old_peer) = old_dispute_contract {
-            rotate_authorized_peer(&env, &old_peer, &dispute_contract);
+            rotate_authorized_peer(&env, &old_peer, &pending.address);
         } else {
-            // No previous peer recorded: grant the new peer directly.
-            let key = DataKey::AuthorizedContract(dispute_contract.clone());
+            let key = DataKey::AuthorizedContract(pending.address.clone());
             env.storage().persistent().set(&key, &true);
             env.storage().persistent().extend_ttl(
                 &key,
@@ -358,11 +551,24 @@ impl IdentityReputationContract {
         }
         env.storage()
             .instance()
-            .set(&DataKey::DisputeContract, &dispute_contract);
+            .set(&DataKey::DisputeContract, &pending.address);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingDisputeContract);
+        env.storage().instance().extend_ttl(
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
         env.events().publish(
             (events::dispute_contract_updated(&env),),
-            (admin, dispute_contract),
+            (pending.proposed_by, pending.address),
         );
+    }
+
+    pub fn get_pending_dispute_contract(env: Env) -> Option<PendingPeerContractChange> {
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingDisputeContract)
     }
 
     pub fn get_delivery_contract(env: Env) -> Address {
@@ -377,6 +583,69 @@ impl IdentityReputationContract {
             .instance()
             .get(&DataKey::DisputeContract)
             .unwrap_or_else(|| panic_with_error!(&env, TrustchainError::NotInitialized))
+    }
+
+    /// Propose an escrow contract address. The address takes effect only
+    /// after the three-day review period and a separate confirmation.
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
+    pub fn set_escrow_contract(env: Env, admin: Address, escrow_contract: Address) {
+        admin.require_auth();
+        if !is_admin(&env, &admin) {
+            panic_with_error!(&env, TrustchainError::Unauthorized);
+        }
+        validate_peer_address(&env, &escrow_contract);
+        let activates_at = env
+            .ledger()
+            .timestamp()
+            .saturating_add(shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS);
+        env.storage().instance().set(
+            &DataKey::PendingEscrowContract,
+            &PendingPeerContractChange {
+                address: escrow_contract.clone(),
+                proposed_by: admin.clone(),
+                activates_at,
+            },
+        );
+        extend_instance_ttl(&env);
+        env.events().publish(
+            (soroban_sdk::Symbol::new(&env, "escrow_contract_proposed"),),
+            (admin, escrow_contract, activates_at),
+        );
+    }
+
+    /// Activate the pending escrow contract once its timelock has elapsed.
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
+    pub fn confirm_escrow_contract(env: Env) {
+        let pending: PendingPeerContractChange = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingEscrowContract)
+            .unwrap_or_else(|| panic_with_error!(&env, TrustchainError::NoPendingContractChange));
+        if env.ledger().timestamp() < pending.activates_at {
+            panic_with_error!(&env, TrustchainError::ContractChangeTimelockNotElapsed);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::EscrowContract, &pending.address);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingEscrowContract);
+        env.storage().instance().extend_ttl(
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
+        env.events().publish(
+            (soroban_sdk::Symbol::new(&env, "escrow_contract_updated"),),
+            (pending.proposed_by, pending.address),
+        );
+    }
+
+    pub fn get_pending_escrow_contract(env: Env) -> Option<PendingPeerContractChange> {
+        env.storage().instance().get(&DataKey::PendingEscrowContract)
+    }
+
+    pub fn get_escrow_contract(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::EscrowContract)
     }
 
     pub fn is_authorized_contract(env: Env, contract_addr: Address) -> bool {
@@ -429,6 +698,7 @@ impl IdentityReputationContract {
                 ttl::LEDGER_TTL_THRESHOLD,
                 ttl::LEDGER_TTL_EXTEND_TO,
             );
+            extend_instance_ttl(&env);
             return existing;
         }
 
@@ -447,6 +717,7 @@ impl IdentityReputationContract {
             ttl::LEDGER_TTL_THRESHOLD,
             ttl::LEDGER_TTL_EXTEND_TO,
         );
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (events::driver_registered(&env),),
@@ -472,6 +743,7 @@ impl IdentityReputationContract {
 
         let key = DataKey::UserProfile(user.clone());
         if env.storage().persistent().has(&key) {
+            extend_instance_ttl(&env);
             return env.storage().persistent().get(&key).unwrap();
         }
 
@@ -481,6 +753,7 @@ impl IdentityReputationContract {
             ttl::LEDGER_TTL_THRESHOLD,
             ttl::LEDGER_TTL_EXTEND_TO,
         );
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (events::user_registered(&env),),
@@ -532,6 +805,7 @@ impl IdentityReputationContract {
             ttl::LEDGER_TTL_THRESHOLD,
             ttl::LEDGER_TTL_EXTEND_TO,
         );
+        extend_instance_ttl(&env);
         profile
     }
 
@@ -571,6 +845,7 @@ impl IdentityReputationContract {
             ttl::LEDGER_TTL_THRESHOLD,
             ttl::LEDGER_TTL_EXTEND_TO,
         );
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (events::kyc_status_updated(&env),),
@@ -648,7 +923,14 @@ impl IdentityReputationContract {
         let new_score = reputation_up(old_score, points);
         let applied_delta = new_score.saturating_sub(old_score);
         profile.reputation_score = new_score;
-        profile.deliveries_completed += 1;
+        if profile.deliveries_completed == u32::MAX {
+            env.events().publish(
+                (soroban_sdk::Symbol::new(&env, "driver_deliveries_capped"),),
+                (driver.clone(), profile.deliveries_completed),
+            );
+        } else {
+            profile.deliveries_completed = profile.deliveries_completed.saturating_add(1);
+        }
 
         env.storage().persistent().set(&key, &profile);
         env.storage().persistent().extend_ttl(
@@ -681,6 +963,48 @@ impl IdentityReputationContract {
     pub fn is_delivery_credited(env: Env, driver: Address, delivery_id: u64) -> bool {
         let key = DataKey::CreditedDelivery(driver, delivery_id);
         env.storage().persistent().has(&key)
+    }
+
+    /// Extend the TTL of an existing user profile so it is not archived.
+    ///
+    /// Mirrors `extend_driver_profile_ttl`: permissionless, never mutates the
+    /// profile, and returns it so callers can verify it exists (Issue #280).
+    /// Panics with `ProviderNotFound` when no profile was ever registered.
+    pub fn extend_user_profile_ttl(env: Env, user: Address) -> UserProfile {
+        let key = DataKey::UserProfile(user);
+        let profile: UserProfile = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| panic_with_error!(&env, TrustchainError::ProviderNotFound));
+        env.storage().persistent().extend_ttl(
+            &key,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
+        extend_instance_ttl(&env);
+        profile
+    }
+
+    /// Extend the TTL of an existing `CreditedDelivery` replay-protection
+    /// entry so it is not archived (Issue #280).
+    ///
+    /// Permissionless: anyone may pay to keep the deduplication marker live.
+    /// Returns `true` when the entry exists and was renewed, `false` when it
+    /// does not exist (the caller can distinguish "never credited" from an
+    /// archived entry that needs restoration).
+    pub fn extend_credited_delivery_ttl(env: Env, driver: Address, delivery_id: u64) -> bool {
+        let key = DataKey::CreditedDelivery(driver, delivery_id);
+        if !env.storage().persistent().has(&key) {
+            return false;
+        }
+        env.storage().persistent().extend_ttl(
+            &key,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
+        extend_instance_ttl(&env);
+        true
     }
 
     /// Penalize a driver by `points` (e.g. after an adverse dispute ruling).
@@ -862,6 +1186,7 @@ impl IdentityReputationContract {
             ttl::LEDGER_TTL_THRESHOLD,
             ttl::LEDGER_TTL_EXTEND_TO,
         );
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (events::driver_suspended(&env),),
@@ -903,6 +1228,7 @@ impl IdentityReputationContract {
             ttl::LEDGER_TTL_THRESHOLD,
             ttl::LEDGER_TTL_EXTEND_TO,
         );
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (events::driver_reinstated(&env),),

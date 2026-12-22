@@ -383,7 +383,7 @@ fn test_execute_settlement_swap_requires_initialization() {
     let recipient = Address::generate(&env);
 
     let result =
-        client.try_execute_settlement_swap(&caller, &token, &token, &recipient, &100i128, &90i128, &env.ledger().timestamp());
+        client.try_execute_settlement_swap(&caller, &1u64, &caller, &token, &token, &recipient, &100i128, &90i128, &env.ledger().timestamp());
     match result {
         Err(Ok(err)) => assert_eq!(err, TrustchainError::NotInitialized.into()),
         _ => panic!("Expected NotInitialized from un-initialized execute_settlement_swap"),
@@ -413,7 +413,7 @@ fn test_execute_settlement_swap_rejects_non_escrow_caller() {
     let recipient = Address::generate(&env);
 
     let result = client
-        .try_execute_settlement_swap(&intruder, &token, &token, &recipient, &100i128, &90i128, &env.ledger().timestamp());
+        .try_execute_settlement_swap(&intruder, &1u64, &intruder, &token, &token, &recipient, &100i128, &90i128, &env.ledger().timestamp());
     match result {
         Err(Ok(err)) => assert_eq!(err, TrustchainError::Unauthorized.into()),
         _ => panic!("Expected Unauthorized for a non-escrow caller"),
@@ -480,6 +480,59 @@ fn test_execute_settlement_swap_uses_configured_router() {
 }
 
 #[test]
+fn test_execute_settlement_swap_writes_receipt_and_scopes_by_escrow_and_id() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| {
+        li.timestamp = 250;
+    });
+    let contract_id = env.register_contract(None, SettlementContract);
+    let client = SettlementContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let escrow = Address::generate(&env);
+    let other_escrow = Address::generate(&env);
+    let router = env.register_contract(None, MockSwapRouter);
+    let from_token = new_token(&env);
+    let to_token = new_token(&env);
+    let driver = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    client.init(&admin, &escrow);
+    client.set_swap_router(&admin, &router);
+    client.set_driver_preference(&driver, &to_token);
+    token::StellarAssetClient::new(&env, &from_token).mint(&escrow, &100);
+    token::StellarAssetClient::new(&env, &to_token).mint(&router, &200);
+
+    client.execute_settlement_swap(
+        &escrow,
+        &42u64,
+        &driver,
+        &from_token,
+        &to_token,
+        &recipient,
+        &100,
+        &190,
+        &300,
+    );
+
+    let receipt = client.get_swap_receipt(&escrow, &42u64);
+    assert_eq!(
+        receipt,
+        Some(SwapReceipt {
+            driver,
+            recipient,
+            from_token,
+            to_token,
+            amount_in: 100,
+            amount_out: 200,
+            settled_at: 250,
+        })
+    );
+    assert_eq!(client.get_swap_receipt(&other_escrow, &42u64), None);
+    assert_eq!(client.get_swap_receipt(&escrow, &43u64), None);
+}
+
+#[test]
 fn test_execute_settlement_swap_rejects_deadline_beyond_window() {
     let env = Env::default();
     env.mock_all_auths();
@@ -530,6 +583,8 @@ fn test_execute_settlement_swap_revokes_router_allowance_on_success() {
 
     client.execute_settlement_swap(
         &f.escrow,
+        &1u64,
+        &f.recipient,
         &f.from_token,
         &f.to_token,
         &f.recipient,
@@ -555,6 +610,8 @@ fn test_execute_settlement_swap_partial_consumption_leaves_no_allowance() {
 
     let result = client.try_execute_settlement_swap(
         &f.escrow,
+        &1u64,
+        &f.recipient,
         &f.from_token,
         &f.to_token,
         &f.recipient,
@@ -582,6 +639,8 @@ fn test_execute_settlement_swap_full_balance_then_insufficient_balance() {
 
     client.execute_settlement_swap(
         &f.escrow,
+        &1u64,
+        &f.recipient,
         &f.from_token,
         &f.to_token,
         &f.recipient,
@@ -595,6 +654,8 @@ fn test_execute_settlement_swap_full_balance_then_insufficient_balance() {
 
     let result = client.try_execute_settlement_swap(
         &f.escrow,
+        &2u64,
+        &f.recipient,
         &f.from_token,
         &f.to_token,
         &f.recipient,

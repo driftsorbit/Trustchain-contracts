@@ -145,6 +145,33 @@ if [ "$DRY_RUN" = true ]; then
     exit 0
 fi
 
+LOCAL_WASM_SHA256=$(sha256sum "$WASM_PATH" | awk '{print $1}')
+
+# Preflight verification against a known-good release manifest, if one was
+# supplied (#96 / #208). Check the local artifact before submitting the
+# deployment transaction so a missing or mismatched entry fails before fees are
+# spent or a contract is deployed.
+EXPECTED_SHA256=""
+if [ -n "${RELEASE_WASM_SHA256SUMS:-}" ]; then
+    if [ ! -f "$RELEASE_WASM_SHA256SUMS" ]; then
+        echo "${RED}❌ RELEASE_WASM_SHA256SUMS is set but file not found: $RELEASE_WASM_SHA256SUMS${NC}" >&2
+        exit 1
+    fi
+    EXPECTED_SHA256=$(grep -E "  ${CONTRACT_NAME}\.wasm\$" "$RELEASE_WASM_SHA256SUMS" | awk '{print $1}' || true)
+    if [ -z "$EXPECTED_SHA256" ]; then
+        echo "${RED}❌ No entry for ${CONTRACT_NAME}.wasm in release manifest $RELEASE_WASM_SHA256SUMS.${NC}" >&2
+        exit 1
+    fi
+    if [ "$EXPECTED_SHA256" != "$LOCAL_WASM_SHA256" ]; then
+        echo "${RED}❌ Local WASM hash does not match the release artifact for $CONTRACT_NAME!${NC}" >&2
+        echo "   Release manifest ($RELEASE_WASM_SHA256SUMS): $EXPECTED_SHA256" >&2
+        echo "   Built locally ($WASM_PATH):                  $LOCAL_WASM_SHA256" >&2
+        echo "   Aborting before deployment." >&2
+        exit 1
+    fi
+    echo "${GREEN}✓ Local WASM hash matches the release artifact ($EXPECTED_SHA256)${NC}" >&2
+fi
+
 # Deploy the contract
 echo "${YELLOW}Deploying $CONTRACT_NAME...${NC}" >&2
 
@@ -157,6 +184,15 @@ CONTRACT_ID=$(stellar contract deploy \
     --source "$DEPLOYER_IDENTITY" \
     --network "$NETWORK")
 
+# Issue #150: guard against the CLI (or a wrapper) emitting extra status text
+# alongside the ID. Keep only the last non-empty line and validate it looks
+# like a Stellar StrKey contract ID (C... base32, 56 chars) before continuing.
+CONTRACT_ID=$(printf '%s\n' "$CONTRACT_ID" | awk 'NF { last = $0 } END { print last }')
+if ! printf '%s' "$CONTRACT_ID" | grep -Eq '^C[A-Z2-7]{55}$'; then
+    echo "${RED}❌ Deploy did not return a valid contract ID (got: '$CONTRACT_ID').${NC}" >&2
+    exit 1
+fi
+
 echo "${GREEN}✓ $CONTRACT_NAME deployed: $CONTRACT_ID${NC}" >&2
 echo "" >&2
 
@@ -166,7 +202,6 @@ echo "" >&2
 # matches what we just built. A mismatch here means the deploy did not take
 # effect the way we think it did (wrong network, stale CLI, RPC lag, etc.).
 echo "${BLUE}Verifying on-chain WASM for $CONTRACT_NAME...${NC}" >&2
-LOCAL_WASM_SHA256=$(sha256sum "$WASM_PATH" | awk '{print $1}')
 
 VERIFY_DIR=$(mktemp -d)
 trap 'rm -rf "$VERIFY_DIR"' EXIT
@@ -196,78 +231,4 @@ echo "${GREEN}✓ On-chain WASM hash matches the local build ($LOCAL_WASM_SHA256
 # manifest records a hash for this contract, the just-deployed WASM must
 # match it exactly, catching a stale/mismatched deploy that used a build
 # artifact other than the one tagged for this release.
-if [ -n "${RELEASE_WASM_SHA256SUMS:-}" ]; then
-    if [ ! -f "$RELEASE_WASM_SHA256SUMS" ]; then
-        echo "${RED}❌ RELEASE_WASM_SHA256SUMS is set but file not found: $RELEASE_WASM_SHA256SUMS${NC}" >&2
-        exit 1
-    fi
-    EXPECTED_SHA256=$(grep -E "  ${CONTRACT_NAME}\.wasm\$" "$RELEASE_WASM_SHA256SUMS" | awk '{print $1}')
-    if [ -z "$EXPECTED_SHA256" ]; then
-        echo "${YELLOW}⚠ No entry for ${CONTRACT_NAME}.wasm in $RELEASE_WASM_SHA256SUMS; skipping release-hash check.${NC}" >&2
-    elif [ "$EXPECTED_SHA256" != "$DEPLOYED_WASM_SHA256" ]; then
-        echo "${RED}❌ Deployed WASM hash does not match the release artifact for $CONTRACT_NAME!${NC}" >&2
-        echo "   Release manifest ($RELEASE_WASM_SHA256SUMS): $EXPECTED_SHA256" >&2
-        echo "   Deployed on $NETWORK:                        $DEPLOYED_WASM_SHA256" >&2
-        echo "   This deploy does not correspond to the released build. Do not" >&2
-        echo "   record $CONTRACT_ID as the deployed address for this release." >&2
-        exit 1
-    else
-        echo "${GREEN}✓ Deployed WASM hash matches the release artifact ($EXPECTED_SHA256)${NC}" >&2
-    fi
-fi
-
-# Merge this contract's ID into any existing output file for this network,
-# so deploying contracts one at a time doesn't clobber previously deployed IDs.
-declare -A DEPLOYED_IDS
-if [ -f "$OUTPUT_FILE" ]; then
-    # Scope the lookup to the body of the top-level "contracts" object
-    # (tracking brace depth) rather than grepping the whole file, so a key
-    # elsewhere in the manifest that happens to share a contract's name
-    # can't be picked up by mistake.
-    EXISTING_CONTRACTS_BLOCK=$(awk '
-        /"contracts"[[:space:]]*:[[:space:]]*\{/ { in_block=1 }
-        in_block {
-            for (i = 1; i <= length($0); i++) {
-                ch = substr($0, i, 1)
-                if (ch == "{") { depth++; if (depth == 1) next }
-                if (ch == "}") {
-                    depth--
-                    if (depth == 0) { in_block = 0; exit }
-                }
-            }
-            if (in_block) print
-        }
-    ' "$OUTPUT_FILE")
-    for c in "${CONTRACTS[@]}"; do
-        existing_id=$(echo "$EXISTING_CONTRACTS_BLOCK" | grep -o "\"$c\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | grep -o '"[^"]*"$' | tr -d '"')
-        if [ -n "$existing_id" ]; then
-            DEPLOYED_IDS["$c"]="$existing_id"
-        fi
-    done
-fi
-DEPLOYED_IDS["$CONTRACT_NAME"]="$CONTRACT_ID"
-
-{
-    echo "{"
-    echo "  \"network\": \"$NETWORK\","
-    echo "  \"deployed_at\": \"$(date -u +"%Y-%m-%dT%H:%M:%SZ")\","
-    echo "  \"contracts\": {"
-    first=true
-    for c in "${CONTRACTS[@]}"; do
-        if [ -n "${DEPLOYED_IDS[$c]:-}" ]; then
-            if [ "$first" = true ]; then
-                first=false
-            else
-                echo ","
-            fi
-            printf '    "%s": "%s"' "$c" "${DEPLOYED_IDS[$c]}"
-        fi
-    done
-    echo ""
-    echo "  }"
-    echo "}"
-} > "$OUTPUT_FILE"
-
-echo "${GREEN}✓ Contract ID saved to: $OUTPUT_FILE${NC}" >&2
-
-echo "$CONTRACT_ID"
+if [ -n "${RE

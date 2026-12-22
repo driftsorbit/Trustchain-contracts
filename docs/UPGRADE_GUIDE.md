@@ -88,7 +88,7 @@ If your upgrade changes data structures or storage keys, a state migration funct
 
 > **See [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md) for full migration patterns**, including example `migrate_to_v2` functions, batch migration, gradual migration, testing checklists, and recovery procedures.
 >
-> **Note:** No production contract in this repository currently implements `migrate_to_v2` or calls `update_current_contract_wasm`. This tooling is aspirational, tracked in issue [#81](https://github.com/suplex-deal/Trustchain-contracts/issues/81).
+> **Note:** No production contract in this repository currently implements `migrate_to_v2` or calls `update_current_contract_wasm`. This tooling is aspirational, tracked in issue [#154](https://github.com/suplex-deal/Trustchain-contracts/issues/154) (*Implement a state-preserving contract upgrade route before relying on upgrade guide*).
 
 A minimal migration call after deploying looks like:
 
@@ -118,8 +118,8 @@ If issues discovered:
 1. **Assess Impact**: Determine severity
 2. **Pause if Possible**: Call pause function if available
 3. **Notify Users**: Immediate communication
-4. **Deploy Previous Version**: Redeploy working version
-5. **Update References**: Point back to old contract
+4. **Roll Back In-Place (or Redeploy)**: For `escrow_contract`, invoke `upgrade` with the prior WASM hash (`get_previous_wasm_hash` / recorded v1 hash) at the same contract address so live escrow state and balances remain intact
+5. **Update References**: Point back to old contract if a separate address was used
 6. **Post-Mortem**: Document what went wrong
 
 ## Version Compatibility

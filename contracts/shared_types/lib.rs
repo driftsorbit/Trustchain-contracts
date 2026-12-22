@@ -26,6 +26,10 @@ pub enum TrustchainError {
     DuplicateDelivery = 8,
     /// Provider or driver record could not be found.
     ProviderNotFound = 9,
+    /// An address supplied to an initialization or configuration entry point
+    /// is invalid for its role (e.g. it duplicates another required address,
+    /// or points back at the contract being initialized).
+    InvalidAddress = 10,
     /// Protocol is paused and fund movements are halted.
     ProtocolPaused = 11,
     /// Requested operation would exceed a fixed capacity/growth limit
@@ -37,6 +41,11 @@ pub enum TrustchainError {
     NoPendingContractChange = 14,
     /// A peer-contract address change is still within its review period.
     ContractChangeTimelockNotElapsed = 15,
+    /// A supplied address is invalid (self-referential, duplicate, or
+    /// conflicts with an existing role address).
+    InvalidAddress = 16,
+    /// No pending admin handover is queued for acceptance or cancellation.
+    NoPendingAdmin = 17,
 }
 
 /// Review window applied to changes of cross-contract dependencies.
@@ -50,6 +59,16 @@ pub struct PendingPeerContractChange {
     pub address: Address,
     pub proposed_by: Address,
     pub activates_at: u64,
+}
+
+/// A two-step admin handover proposal.  The incoming admin accepts with a
+/// separate `accept_admin_handover` call, preventing a typo from permanently
+/// transferring control to an unusable address.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingAdminHandover {
+    pub new_admin: Address,
+    pub proposed_by: Address,
 }
 
 // Event topic constants for on-chain event tracking
@@ -85,6 +104,11 @@ pub mod events {
     pub const FLEET_DEACTIVATED: &str = "fleet_deactivated";
     pub const FLEET_REACTIVATED: &str = "fleet_reactivated";
     pub const FLEET_OWNER_REASSIGNED: &str = "fleet_owner_reassigned";
+    pub const FLEET_ADMIN_HANDOVER_PROPOSED: &str = "fleet_admin_handover_proposed";
+    pub const FLEET_ADMIN_HANDOVER_ACCEPTED: &str = "fleet_admin_handover_accepted";
+    pub const FLEET_ADMIN_HANDOVER_CANCELLED: &str = "fleet_admin_handover_cancelled";
+    pub const FLEET_OWNER_REASSIGNMENT_CANCELLED: &str = "fleet_owner_reassign_cancelled";
+    pub const FLEET_TREASURY_CHANGE_CANCELLED: &str = "fleet_treasury_change_cancelled";
     pub const FLEET_TREASURY_FORCE_UPDATED: &str = "fleet_treasury_force_updated";
 
     // Dispute resolution topics
@@ -210,6 +234,26 @@ pub mod events {
     /// (e.g. after the original owner key is lost or compromised).
     pub fn fleet_owner_reassigned(env: &Env) -> Symbol {
         Symbol::new(env, FLEET_OWNER_REASSIGNED)
+    }
+
+    pub fn fleet_admin_handover_proposed(env: &Env) -> Symbol {
+        Symbol::new(env, FLEET_ADMIN_HANDOVER_PROPOSED)
+    }
+
+    pub fn fleet_admin_handover_accepted(env: &Env) -> Symbol {
+        Symbol::new(env, FLEET_ADMIN_HANDOVER_ACCEPTED)
+    }
+
+    pub fn fleet_admin_handover_cancelled(env: &Env) -> Symbol {
+        Symbol::new(env, FLEET_ADMIN_HANDOVER_CANCELLED)
+    }
+
+    pub fn fleet_owner_reassignment_cancelled(env: &Env) -> Symbol {
+        Symbol::new(env, FLEET_OWNER_REASSIGNMENT_CANCELLED)
+    }
+
+    pub fn fleet_treasury_change_cancelled(env: &Env) -> Symbol {
+        Symbol::new(env, FLEET_TREASURY_CHANGE_CANCELLED)
     }
 
     /// Emitted when the contract admin force-updates a fleet's treasury
@@ -782,6 +826,12 @@ pub struct ReputationIncreasedEvent {
     pub delivery_id: u64,
     /// Points added to the driver's reputation score.
     pub points: u32,
+    /// Actual change applied after the `MAX_REPUTATION` ceiling was enforced.
+    /// Equal to `points` unless the score was already near the cap, in which
+    /// case it is the residual headroom consumed.
+    pub applied_delta: u32,
+    /// Driver's reputation score after the increase was applied.
+    pub new_score: u32,
 }
 
 #[contracttype]
@@ -814,6 +864,11 @@ pub struct ReputationAwardedEvent {
     pub driver: Address,
     /// Points added to the driver's reputation score (post-cap value may be lower).
     pub points: u32,
+    /// Actual change applied after the `MAX_REPUTATION` ceiling was enforced.
+    /// Equal to `points` unless the score was already near the cap.
+    pub applied_delta: u32,
+    /// Driver's reputation score after the award was applied.
+    pub new_score: u32,
 }
 
 #[contracttype]
@@ -915,6 +970,8 @@ pub enum StorageKey {
     DriverProfile(Address),
     /// Instance storage for protocol-wide configuration.
     ProtocolConfig,
+    /// Instance storage for a pending admin handover candidate address.
+    PendingAdmin,
 }
 
 pub fn delivery_key(id: impl Into<DeliveryId>) -> StorageKey {
@@ -1257,6 +1314,11 @@ mod test {
     #[test]
     fn provider_not_found_has_expected_discriminant() {
         assert_eq!(TrustchainError::ProviderNotFound as u32, 9);
+    }
+
+    #[test]
+    fn invalid_address_has_expected_discriminant() {
+        assert_eq!(TrustchainError::InvalidAddress as u32, 10);
     }
 
     #[test]
@@ -1626,5 +1688,64 @@ mod test {
             DELIVERY_CONTRACT_INITIALIZED => delivery_contract_initialized,
             SWAP_ROUTER_UPDATED => swap_router_updated,
         }
+    }
+
+    #[soroban_sdk::contract]
+    struct DummyInitContract;
+
+    #[soroban_sdk::contractimpl]
+    impl DummyInitContract {}
+
+    #[test]
+    fn trustchain_error_discriminants_remain_stable() {
+        assert_eq!(TrustchainError::Unauthorized as u32, 1);
+        assert_eq!(TrustchainError::AlreadyInitialized as u32, 2);
+        assert_eq!(TrustchainError::NotInitialized as u32, 3);
+        assert_eq!(TrustchainError::DeliveryNotFound as u32, 4);
+        assert_eq!(TrustchainError::InvalidState as u32, 5);
+        assert_eq!(TrustchainError::InsufficientFunds as u32, 6);
+        assert_eq!(TrustchainError::DuplicateDelivery as u32, 8);
+        assert_eq!(TrustchainError::ProviderNotFound as u32, 9);
+        assert_eq!(TrustchainError::ProtocolPaused as u32, 11);
+        assert_eq!(TrustchainError::LimitExceeded as u32, 12);
+        assert_eq!(TrustchainError::TimelockNotElapsed as u32, 13);
+        assert_eq!(TrustchainError::NoPendingContractChange as u32, 14);
+        assert_eq!(TrustchainError::ContractChangeTimelockNotElapsed as u32, 15);
+        assert_eq!(TrustchainError::InvalidAddress as u32, 16);
+    }
+
+    #[test]
+    fn validate_init_addresses_accepts_distinct_non_self_addresses() {
+        let env = Env::default();
+        let contract_id = env.register(DummyInitContract, ());
+        let a = Address::generate(&env);
+        let b = Address::generate(&env);
+        let c = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            validate_init_addresses(&env, &[&a, &b, &c]);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #16)")]
+    fn validate_init_addresses_rejects_self_address() {
+        let env = Env::default();
+        let contract_id = env.register(DummyInitContract, ());
+        let a = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            validate_init_addresses(&env, &[&a, &contract_id]);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #16)")]
+    fn validate_init_addresses_rejects_repeated_address() {
+        let env = Env::default();
+        let contract_id = env.register(DummyInitContract, ());
+        let a = Address::generate(&env);
+        let b = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            validate_init_addresses(&env, &[&a, &b, &a]);
+        });
     }
 }
