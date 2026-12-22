@@ -107,7 +107,7 @@ impl MockEscrowContract {
         if env.storage().instance().has(&delivery_id) {
             let mut record: shared_types::EscrowRecord =
                 env.storage().instance().get(&delivery_id).unwrap();
-            record.status = shared_types::EscrowStatus::Refunded;
+            record.status = shared_types::EscrowStatus::Split;
             env.storage().instance().set(&delivery_id, &record);
         }
     }
@@ -344,9 +344,8 @@ fn test_expired_admin_add_approval_cannot_complete_roster_change() {
     assert!(!dispute_client.is_admin(&nominee));
 
     // Advance past the approval validity window.
-    env.ledger().set_timestamp(
-        env.ledger().timestamp() + shared_types::ADMIN_APPROVAL_VALIDITY_SECONDS + 1,
-    );
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + PENDING_ADMIN_APPROVAL_TTL_SECONDS + 1);
 
     // The stale approval no longer counts; the nominee is not added.
     let result = dispute_client.try_add_admin(&second_admin, &nominee);
@@ -386,9 +385,8 @@ fn test_expired_admin_remove_approval_cannot_complete_roster_change() {
     approve_admin_add(&dispute_client, &admin, &second_admin, &third_admin);
 
     dispute_client.remove_admin(&admin, &third_admin);
-    env.ledger().set_timestamp(
-        env.ledger().timestamp() + shared_types::ADMIN_APPROVAL_VALIDITY_SECONDS + 1,
-    );
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + PENDING_ADMIN_APPROVAL_TTL_SECONDS + 1);
 
     let result = dispute_client.try_remove_admin(&second_admin, &third_admin);
     match result {

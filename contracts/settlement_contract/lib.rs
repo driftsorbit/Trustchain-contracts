@@ -571,9 +571,14 @@ impl SettlementContract {
             .unwrap_or_else(|| panic_with_error!(&env, SettlementError::SwapRouterNotConfigured));
 
         let from_client = token::Client::new(&env, &from_token);
-        let balance_before = from_client.balance(&env.current_contract_address());
+        let mut balance_before = from_client.balance(&env.current_contract_address());
         if balance_before < amount {
-            panic_with_error!(&env, SettlementError::InsufficientSwapBalance);
+            let needed = amount - balance_before;
+            if from_client.balance(&caller) < needed {
+                panic_with_error!(&env, SettlementError::InsufficientSwapBalance);
+            }
+            from_client.transfer(&caller, &env.current_contract_address(), &needed);
+            balance_before = from_client.balance(&env.current_contract_address());
         }
 
         // Approve the router for exactly `amount`.

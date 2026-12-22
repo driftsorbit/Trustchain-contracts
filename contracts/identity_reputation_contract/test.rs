@@ -2,7 +2,10 @@ use super::*;
 use proptest::prelude::*;
 use shared_types::TrustchainError;
 use soroban_sdk::{
-    testutils::{storage::Persistent as _, Address as _, Events, Ledger as _},
+    testutils::{
+        storage::{Instance as _, Persistent as _},
+        Address as _, Events, Ledger as _,
+    },
     xdr, Address, Env, Symbol, TryFromVal, Val,
 };
 
@@ -1781,4 +1784,220 @@ fn test_increase_reputation_saturates_deliveries_completed_at_u32_max() {
         }
     }
     assert!(saw_cap, "driver_deliveries_capped event not found");
+}
+
+// ── Issue #281: Two-step admin handover & structural peer-address validation ─
+
+#[test]
+fn test_two_step_admin_handover() {
+    let (env, admin, client, _delivery, _dispute) = setup_wired();
+    let new_admin = Address::generate(&env);
+
+    assert_eq!(client.get_admin(), admin);
+    assert_eq!(client.get_pending_admin(), None);
+
+    client.propose_admin(&admin, &new_admin);
+    assert_eq!(client.get_admin(), admin);
+    assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
+
+    client.accept_admin(&new_admin);
+    assert_eq!(client.get_admin(), new_admin);
+    assert_eq!(client.get_pending_admin(), None);
+
+    // Old admin is no longer authorized; new admin can update config.
+    let cfg = ReputationConfig {
+        base_points: 7,
+        heavy_cargo_points: 4,
+        fragile_points: 3,
+    };
+    let old_err = client
+        .try_set_reputation_config(&admin, &cfg)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(old_err, TrustchainError::Unauthorized.into());
+
+    client.set_reputation_config(&new_admin, &cfg);
+    assert_eq!(client.get_reputation_config(), cfg);
+}
+
+#[test]
+fn test_cancel_admin_proposal() {
+    let (env, admin, client, _delivery, _dispute) = setup_wired();
+    let new_admin = Address::generate(&env);
+
+    client.propose_admin(&admin, &new_admin);
+    assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
+
+    client.cancel_admin_proposal(&admin);
+    assert_eq!(client.get_pending_admin(), None);
+    assert_eq!(client.get_admin(), admin);
+
+    let err = client
+        .try_accept_admin(&new_admin)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TrustchainError::InvalidState.into());
+}
+
+#[test]
+fn test_admin_handover_auth_and_validation_errors() {
+    let (env, admin, client, _delivery, _dispute) = setup_wired();
+    let attacker = Address::generate(&env);
+    let nominee = Address::generate(&env);
+
+    // Non-admin cannot propose or cancel.
+    let propose_err = client
+        .try_propose_admin(&attacker, &nominee)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(propose_err, TrustchainError::Unauthorized.into());
+
+    let cancel_err = client
+        .try_cancel_admin_proposal(&attacker)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(cancel_err, TrustchainError::Unauthorized.into());
+
+    // Proposing self-contract or current admin fails with InvalidAddress.
+    let self_err = client
+        .try_propose_admin(&admin, &client.address)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(self_err, TrustchainError::InvalidAddress.into());
+
+    let same_admin_err = client
+        .try_propose_admin(&admin, &admin)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(same_admin_err, TrustchainError::InvalidAddress.into());
+
+    // Wrong candidate cannot accept.
+    client.propose_admin(&admin, &nominee);
+    let wrong_accept_err = client
+        .try_accept_admin(&attacker)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(wrong_accept_err, TrustchainError::Unauthorized.into());
+}
+
+#[test]
+fn test_peer_and_allowlist_setters_reject_self_and_admin() {
+    let (_env, admin, client, _delivery, _dispute) = setup_wired();
+
+    for bad_addr in [client.address.clone(), admin.clone()] {
+        assert_eq!(
+            client
+                .try_set_delivery_contract(&admin, &bad_addr)
+                .unwrap_err()
+                .unwrap(),
+            TrustchainError::InvalidAddress.into()
+        );
+        assert_eq!(
+            client
+                .try_set_dispute_contract(&admin, &bad_addr)
+                .unwrap_err()
+                .unwrap(),
+            TrustchainError::InvalidAddress.into()
+        );
+        assert_eq!(
+            client
+                .try_set_escrow_contract(&admin, &bad_addr)
+                .unwrap_err()
+                .unwrap(),
+            TrustchainError::InvalidAddress.into()
+        );
+        assert_eq!(
+            client
+                .try_set_authorized_contract(&admin, &bad_addr, &true)
+                .unwrap_err()
+                .unwrap(),
+            TrustchainError::InvalidAddress.into()
+        );
+        assert_eq!(
+            client
+                .try_set_authorized_contract(&admin, &bad_addr, &false)
+                .unwrap_err()
+                .unwrap(),
+            TrustchainError::InvalidAddress.into()
+        );
+    }
+}
+
+// ── Issue #279: Instance TTL extension across config, moderation & onboarding ─
+
+fn instance_ttl(env: &Env, client: &IdentityReputationContractClient) -> u32 {
+    env.as_contract(&client.address, || env.storage().instance().get_ttl())
+}
+
+fn age_instance_below_threshold(env: &Env, client: &IdentityReputationContractClient) {
+    env.ledger().with_mut(|l| {
+        l.sequence_number += ttl::LEDGER_TTL_EXTEND_TO - ttl::LEDGER_TTL_THRESHOLD + 1;
+    });
+    assert!(instance_ttl(env, client) < ttl::LEDGER_TTL_THRESHOLD);
+}
+
+#[test]
+fn test_configuration_setters_extend_instance_ttl() {
+    let (env, admin, client, delivery_contract, _dispute) = setup_wired();
+
+    age_instance_below_threshold(&env, &client);
+    client.set_reputation_config(
+        &admin,
+        &ReputationConfig {
+            base_points: 6,
+            heavy_cargo_points: 4,
+            fragile_points: 2,
+        },
+    );
+    assert_eq!(instance_ttl(&env, &client), ttl::LEDGER_TTL_EXTEND_TO);
+
+    age_instance_below_threshold(&env, &client);
+    let new_dispute = Address::generate(&env);
+    client.set_dispute_contract(&admin, &new_dispute);
+    assert_eq!(instance_ttl(&env, &client), ttl::LEDGER_TTL_EXTEND_TO);
+
+    age_instance_below_threshold(&env, &client);
+    client.set_authorized_contract(&admin, &delivery_contract, &false);
+    assert_eq!(instance_ttl(&env, &client), ttl::LEDGER_TTL_EXTEND_TO);
+}
+
+#[test]
+fn test_onboarding_and_moderation_extend_instance_ttl() {
+    let (env, admin, client, _delivery, _dispute) = setup_wired();
+    let cfg = ReputationConfig {
+        base_points: 8,
+        heavy_cargo_points: 4,
+        fragile_points: 2,
+    };
+    client.set_reputation_config(&admin, &cfg);
+
+    let driver = Address::generate(&env);
+    let user = Address::generate(&env);
+
+    age_instance_below_threshold(&env, &client);
+    client.register_driver(&driver);
+    assert_eq!(instance_ttl(&env, &client), ttl::LEDGER_TTL_EXTEND_TO);
+
+    age_instance_below_threshold(&env, &client);
+    client.register_user(&user);
+    assert_eq!(instance_ttl(&env, &client), ttl::LEDGER_TTL_EXTEND_TO);
+
+    age_instance_below_threshold(&env, &client);
+    client.extend_driver_profile_ttl(&driver);
+    assert_eq!(instance_ttl(&env, &client), ttl::LEDGER_TTL_EXTEND_TO);
+
+    age_instance_below_threshold(&env, &client);
+    client.update_driver_kyc_status(&admin, &driver, &true);
+    assert_eq!(instance_ttl(&env, &client), ttl::LEDGER_TTL_EXTEND_TO);
+
+    age_instance_below_threshold(&env, &client);
+    client.suspend_driver(&admin, &driver);
+    assert_eq!(instance_ttl(&env, &client), ttl::LEDGER_TTL_EXTEND_TO);
+
+    age_instance_below_threshold(&env, &client);
+    client.reinstate_driver(&admin, &driver);
+    assert_eq!(instance_ttl(&env, &client), ttl::LEDGER_TTL_EXTEND_TO);
+
+    assert_eq!(client.get_admin(), admin);
+    assert_eq!(client.get_reputation_config(), cfg);
 }
